@@ -25,6 +25,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
@@ -137,11 +138,17 @@ class QuickCircleAccessibilityService : AccessibilityService() {
     private var currentLiveProcessToken = 0L
     private var lastLiveEmittedSignature: List<Pair<Int, String>>? = null
     private var liveCaptureInFlight = false
+    private var pendingLiveRescan = false
+    private var pendingLiveRescanForce = false
+    private var lastLiveForegroundPkg: String? = null
     private var lastLiveFingerprint: IntArray? = null
     private var lastLiveTargetLang: String? = null
     private var lastLiveScreenSize: Pair<Int, Int>? = null
-    private var suppressLiveEventsUntilMs = 0L
+    private var suppressSelfWindowEventsUntilMs = 0L
     private var liveDebouncedCaptureRunnable: Runnable? = null
+    private var liveDebounceWindowStartMs = 0L
+    private var livePendingCaptureDueMs = 0L
+    private var livePendingCaptureForce = false
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -394,6 +401,11 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                     downTimeMs = System.currentTimeMillis()
                     triggeredInGesture = false
 
+                    if (!isDeviceLockedOrAod()) {
+                        OcrAndLensEngine.prewarmLatin(applicationContext)
+                        OcrAndLensEngine.prewarmMoEOnInvoke(applicationContext, delayMs = 0L)
+                    }
+
                     if (mode == TriggerMode.SHORT_HOLD) {
                         val runnable = Runnable {
                             if (!triggeredInGesture) {
@@ -605,7 +617,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
             updateTriggerWindowVisibility()
             return
         }
-        OcrAndLensEngine.prewarmMoEOnInvoke(applicationContext)
+        OcrAndLensEngine.prewarmMoEOnInvoke(applicationContext, delayMs = 0L)
         if (currentConfig.hapticFeedback) {
             performShortHaptic()
         }
@@ -742,6 +754,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                         scriptMode = currentConfig.scriptMode,
                         initialTargetLanguageCode = currentConfig.targetLanguageCode,
                         hapticEnabled = currentConfig.hapticFeedback,
+                        autoLoadMoEAfterLatin = currentConfig.autoLoadMoEAfterLatin,
                         onTargetLanguageChanged = { code ->
                             serviceScope.launch {
                                 repository.updateConfig { it.copy(targetLanguageCode = code) }
@@ -845,6 +858,12 @@ class QuickCircleAccessibilityService : AccessibilityService() {
         lastLiveTargetLang = null
         lastLiveScreenSize = null
         lastLiveEmittedSignature = null
+        pendingLiveRescan = false
+        pendingLiveRescanForce = false
+        lastLiveForegroundPkg = null
+        livePendingCaptureDueMs = 0L
+        livePendingCaptureForce = false
+        liveDebounceWindowStartMs = 0L
         currentLiveProcessToken++
 
         attachLiveTranslationLayer()
@@ -862,7 +881,13 @@ class QuickCircleAccessibilityService : AccessibilityService() {
         liveProcessJob = null
         liveDebouncedCaptureRunnable?.let { mainHandler.removeCallbacks(it) }
         liveDebouncedCaptureRunnable = null
+        livePendingCaptureDueMs = 0L
+        livePendingCaptureForce = false
+        liveDebounceWindowStartMs = 0L
         liveCaptureInFlight = false
+        pendingLiveRescan = false
+        pendingLiveRescanForce = false
+        lastLiveForegroundPkg = null
         liveScanningFlow.value = false
         liveScrollSettlingFlow.value = false
         liveBlocksFlow.value = emptyList()
@@ -925,7 +950,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
 
         liveTranslationContainer = container
         try {
-            suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 260L
+            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
             windowManager.addView(container, layerParams)
         } catch (e: Exception) {
             Log.e(TAG, "Failed adding Live Translate layer", e)
@@ -998,7 +1023,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                         onTogglePause = {
                             val nextPaused = !livePausedFlow.value
                             livePausedFlow.value = nextPaused
-                            suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 550L
+                            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
                             liveTranslationContainer?.visibility =
                                 if (nextPaused) View.GONE else View.VISIBLE
                             if (!nextPaused) {
@@ -1006,7 +1031,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                             }
                         },
                         onSelectTargetLanguage = { code ->
-                            suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 550L
+                            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
                             serviceScope.launch {
                                 repository.updateConfig { it.copy(targetLanguageCode = code) }
                             }
@@ -1023,7 +1048,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                             liveHudY = (liveHudY + dy).coerceIn(0f, maxY)
                             hudParams.x = liveHudX.roundToInt()
                             hudParams.y = liveHudY.roundToInt()
-                            suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 500L
+                            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 180L
                             liveHudContainer?.let { view ->
                                 if (view.parent != null) {
                                     try {
@@ -1057,7 +1082,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
 
         liveHudContainer = container
         try {
-            suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 260L
+            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
             windowManager.addView(container, hudParams)
         } catch (e: Exception) {
             Log.e(TAG, "Failed adding Live Translate HUD", e)
@@ -1081,42 +1106,119 @@ class QuickCircleAccessibilityService : AccessibilityService() {
         liveHudLifecycleOwner = null
     }
 
+    private fun clearLiveOverlayForTransition() {
+        currentLiveProcessToken++
+        liveProcessJob?.cancel()
+        liveProcessJob = null
+        liveScanningFlow.value = false
+        liveScrollSettlingFlow.value = false
+        liveBlocksFlow.value = emptyList()
+        liveInlineStateFlow.value = InlineScreenTranslationState(targetLangCode = currentConfig.targetLanguageCode)
+        lastLiveEmittedSignature = null
+        lastLiveFingerprint = null
+    }
+
     private fun onLiveContentEvent(eventType: Int, eventPkg: String?) {
         if (!_isLiveTranslateActive.value || livePausedFlow.value || isDeviceLockedOrAod()) return
-        if (liveCaptureInFlight) return
-        val now = SystemClock.uptimeMillis()
-        if (now < suppressLiveEventsUntilMs) return
 
-        // Never allow our own HUD spinner / chip recompositions or language strip scroll to re-trigger capture
-        if (eventPkg == packageName &&
-            (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)
-        ) {
+        // Never let our own HUD/overlay windows re-trigger captures
+        if (eventPkg == packageName) return
+
+        val now = SystemClock.uptimeMillis()
+        val isWindowTopologyNoise = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventPkg == null)
+        if (isWindowTopologyNoise && now < suppressSelfWindowEventsUntilMs) {
             return
         }
 
-        when (eventType) {
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                // Hide stale floating boxes only while user actively scrolls, then re-capture when scroll settles
-                liveScrollSettlingFlow.value = true
-                scheduleLiveCapture(delayMs = 420L, forceRefresh = false)
+        val isForegroundSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventPkg != null &&
+            eventPkg != "com.android.systemui" &&
+            lastLiveForegroundPkg != null &&
+            lastLiveForegroundPkg != eventPkg
+
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventPkg != null &&
+            eventPkg != "com.android.systemui"
+        ) {
+            lastLiveForegroundPkg = eventPkg
+        }
+
+        if (isForegroundSwitch) {
+            clearLiveOverlayForTransition()
+        } else if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            // Cancel stale OCR/translation immediately and hide moving text while scrolling/transitioning
+            currentLiveProcessToken++
+            liveProcessJob?.cancel()
+            liveScrollSettlingFlow.value = true
+        }
+
+        if (liveCaptureInFlight) {
+            pendingLiveRescan = true
+            if (isForegroundSwitch || eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                pendingLiveRescanForce = true
             }
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                scheduleLiveCapture(delayMs = 360L, forceRefresh = false)
+            return
+        }
+
+        when {
+            isForegroundSwitch -> {
+                scheduleLiveCapture(delayMs = 220L, forceRefresh = true, resetDebounce = true)
+            }
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                scheduleLiveCapture(delayMs = 280L, forceRefresh = true, resetDebounce = true)
+            }
+            eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                scheduleLiveCapture(delayMs = 340L, forceRefresh = false, resetDebounce = true)
             }
             else -> {
-                scheduleLiveCapture(delayMs = 600L, forceRefresh = false)
+                // Coalesce frequent content changes without starving updates behind continuous animations
+                scheduleLiveCapture(delayMs = 380L, forceRefresh = false, resetDebounce = false)
             }
         }
     }
 
-    private fun scheduleLiveCapture(delayMs: Long, forceRefresh: Boolean) {
+    private fun scheduleLiveCapture(
+        delayMs: Long,
+        forceRefresh: Boolean,
+        resetDebounce: Boolean = true
+    ) {
         if (!_isLiveTranslateActive.value || livePausedFlow.value) return
-        liveDebouncedCaptureRunnable?.let { mainHandler.removeCallbacks(it) }
+        val now = SystemClock.uptimeMillis()
+        if (forceRefresh) {
+            pendingLiveRescanForce = true
+        }
+        val existing = liveDebouncedCaptureRunnable
+        if (existing != null && livePendingCaptureDueMs > now) {
+            val combinedForce = livePendingCaptureForce || forceRefresh
+            val withinMaxStarvation = (now - liveDebounceWindowStartMs) < 900L
+            if (!resetDebounce && !forceRefresh) {
+                // Keep existing deadline so continuous UI animations cannot starve capture
+                return
+            }
+            if (!forceRefresh && !withinMaxStarvation) {
+                // Already waited >= 900ms during scroll/events; let pending capture fire promptly
+                return
+            }
+            mainHandler.removeCallbacks(existing)
+            livePendingCaptureForce = combinedForce
+        } else {
+            liveDebounceWindowStartMs = now
+            livePendingCaptureForce = forceRefresh
+        }
+
+        val effectiveForce = livePendingCaptureForce
         val runnable = Runnable {
-            captureAndProcessLiveFrame(forceRefresh = forceRefresh)
+            liveDebouncedCaptureRunnable = null
+            livePendingCaptureDueMs = 0L
+            livePendingCaptureForce = false
+            liveDebounceWindowStartMs = 0L
+            captureAndProcessLiveFrame(forceRefresh = effectiveForce)
         }
         liveDebouncedCaptureRunnable = runnable
+        livePendingCaptureDueMs = now + delayMs
         if (delayMs <= 0L) {
             mainHandler.post(runnable)
         } else {
@@ -1147,77 +1249,111 @@ class QuickCircleAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun runAfterTwoDisplayFrames(action: () -> Unit) {
+        try {
+            Choreographer.getInstance().postFrameCallback {
+                Choreographer.getInstance().postFrameCallback {
+                    mainHandler.post(action)
+                }
+            }
+        } catch (_: Throwable) {
+            mainHandler.postDelayed(action, 36L)
+        }
+    }
+
     private fun captureAndProcessLiveFrame(forceRefresh: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         if (!_isLiveTranslateActive.value || livePausedFlow.value || liveCaptureInFlight) return
         if (isDeviceLockedOrAod() || overlayContainer != null || isCapturing) return
 
         liveCaptureInFlight = true
+        pendingLiveRescan = false
         val layer = liveTranslationContainer
         val needTempHide = layer != null &&
             liveBlocksFlow.value.isNotEmpty() &&
             !liveScrollSettlingFlow.value &&
             layer.visibility == View.VISIBLE
 
-        suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 650L
         if (needTempHide) {
-            layer?.visibility = View.INVISIBLE
+            suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
+            layer.visibility = View.INVISIBLE
         }
 
-        val captureDelay = if (needTempHide) 28L else 0L
-        mainHandler.postDelayed({
+        val performCapture = {
             if (!_isLiveTranslateActive.value || livePausedFlow.value || isDeviceLockedOrAod()) {
                 liveCaptureInFlight = false
                 if (needTempHide && _isLiveTranslateActive.value && !livePausedFlow.value) {
-                    layer?.visibility = View.VISIBLE
+                    suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
+                    layer.visibility = View.VISIBLE
                 }
-                return@postDelayed
-            }
+            } else {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            liveCaptureInFlight = false
+                            if (needTempHide && _isLiveTranslateActive.value && !livePausedFlow.value) {
+                                suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
+                                layer.visibility = View.VISIBLE
+                            }
 
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        liveCaptureInFlight = false
-                        suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 600L
-                        if (needTempHide && _isLiveTranslateActive.value && !livePausedFlow.value) {
-                            layer?.visibility = View.VISIBLE
+                            val buffer = screenshot.hardwareBuffer
+                            val softwareBitmap = try {
+                                val hwBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                val copy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                                hwBitmap?.recycle()
+                                copy
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Live screenshot bitmap conversion failed", e)
+                                null
+                            } finally {
+                                buffer.close()
+                            }
+
+                            val shouldRescan = pendingLiveRescan
+                            val rescanForce = pendingLiveRescanForce
+                            pendingLiveRescan = false
+                            pendingLiveRescanForce = false
+
+                            if (softwareBitmap != null && _isLiveTranslateActive.value && !livePausedFlow.value) {
+                                processCapturedLiveBitmap(softwareBitmap, forceRefresh)
+                            } else {
+                                softwareBitmap?.recycle()
+                                liveScrollSettlingFlow.value = false
+                            }
+
+                            if (shouldRescan && _isLiveTranslateActive.value && !livePausedFlow.value) {
+                                scheduleLiveCapture(delayMs = 180L, forceRefresh = rescanForce, resetDebounce = true)
+                            }
                         }
 
-                        val buffer = screenshot.hardwareBuffer
-                        val softwareBitmap = try {
-                            val hwBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                            val copy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                            hwBitmap?.recycle()
-                            copy
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Live screenshot bitmap conversion failed", e)
-                            null
-                        } finally {
-                            buffer.close()
-                        }
-
-                        if (softwareBitmap != null && _isLiveTranslateActive.value && !livePausedFlow.value) {
-                            processCapturedLiveBitmap(softwareBitmap, forceRefresh)
-                        } else {
-                            softwareBitmap?.recycle()
+                        override fun onFailure(errorCode: Int) {
+                            liveCaptureInFlight = false
                             liveScrollSettlingFlow.value = false
+                            if (needTempHide && _isLiveTranslateActive.value && !livePausedFlow.value) {
+                                suppressSelfWindowEventsUntilMs = SystemClock.uptimeMillis() + 200L
+                                layer.visibility = View.VISIBLE
+                            }
+                            val shouldRescan = pendingLiveRescan
+                            val rescanForce = pendingLiveRescanForce
+                            pendingLiveRescan = false
+                            pendingLiveRescanForce = false
+                            Log.w(TAG, "Live takeScreenshot failed errorCode=$errorCode")
+                            if (shouldRescan && _isLiveTranslateActive.value && !livePausedFlow.value) {
+                                scheduleLiveCapture(delayMs = 240L, forceRefresh = rescanForce, resetDebounce = true)
+                            }
                         }
                     }
+                )
+            }
+        }
 
-                    override fun onFailure(errorCode: Int) {
-                        liveCaptureInFlight = false
-                        liveScrollSettlingFlow.value = false
-                        suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 450L
-                        if (needTempHide && _isLiveTranslateActive.value && !livePausedFlow.value) {
-                            layer?.visibility = View.VISIBLE
-                        }
-                        Log.w(TAG, "Live takeScreenshot failed errorCode=$errorCode")
-                    }
-                }
-            )
-        }, captureDelay)
+        if (needTempHide) {
+            runAfterTwoDisplayFrames(performCapture)
+        } else {
+            performCapture()
+        }
     }
 
     private fun processCapturedLiveBitmap(bitmap: Bitmap, forceRefresh: Boolean) {
@@ -1253,6 +1389,12 @@ class QuickCircleAccessibilityService : AccessibilityService() {
             liveScrollSettlingFlow.value = false
             bitmap.recycle()
             return
+        }
+
+        // Screen visibly changed: clear stale translations from the previous screen right away so nothing gets stuck
+        if (liveBlocksFlow.value.isNotEmpty()) {
+            liveBlocksFlow.value = emptyList()
+            liveInlineStateFlow.value = InlineScreenTranslationState(targetLangCode = targetLang)
         }
 
         lastLiveFingerprint = fingerprint
@@ -1293,13 +1435,15 @@ class QuickCircleAccessibilityService : AccessibilityService() {
 
                     val filteredAnalysis = analysis.copy(blocks = filteredBlocks)
                     if (filteredBlocks.isEmpty()) {
-                        if (isFinal && currentLiveProcessToken == jobToken) {
+                        if (currentLiveProcessToken == jobToken) {
                             lastLiveEmittedSignature = emptyList()
                             liveBitmapSizeFlow.value = bitmap.width to bitmap.height
                             liveBlocksFlow.value = emptyList()
                             liveInlineStateFlow.value = InlineScreenTranslationState(targetLangCode = targetLang)
                             liveScrollSettlingFlow.value = false
-                            liveScanningFlow.value = false
+                            if (isFinal) {
+                                liveScanningFlow.value = false
+                            }
                         }
                         return@analyzeFullScreenProgressive
                     }
@@ -1314,7 +1458,6 @@ class QuickCircleAccessibilityService : AccessibilityService() {
                         useCache = true
                     ) { state ->
                         if (currentLiveProcessToken != jobToken) return@translateBlocksInline
-                        suppressLiveEventsUntilMs = SystemClock.uptimeMillis() + 300L
                         lastLiveEmittedSignature = signature
                         liveBitmapSizeFlow.value = bitmap.width to bitmap.height
                         liveBlocksFlow.value = enriched.blocks
@@ -1377,7 +1520,7 @@ class QuickCircleAccessibilityService : AccessibilityService() {
         fun triggerFromTile(): Boolean {
             val instance = activeInstance ?: return false
             if (instance.isDeviceLockedOrAod()) return false
-            OcrAndLensEngine.prewarmMoEOnInvoke(instance.applicationContext)
+            OcrAndLensEngine.prewarmMoEOnInvoke(instance.applicationContext, delayMs = 0L)
             instance.mainHandler.postDelayed({
                 instance.captureAndShowOverlay()
             }, 260L)

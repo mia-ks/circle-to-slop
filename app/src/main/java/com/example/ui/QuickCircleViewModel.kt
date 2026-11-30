@@ -201,6 +201,12 @@ class QuickCircleViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun setAutoLoadMoEAfterLatin(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateConfig { it.copy(autoLoadMoEAfterLatin = enabled) }
+        }
+    }
+
     fun resetDefaults() {
         viewModelScope.launch {
             repository.resetToDefault()

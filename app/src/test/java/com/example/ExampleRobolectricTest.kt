@@ -117,6 +117,26 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `google translate bridge disables external handler redirect and avoids process text fallback`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intents = OcrAndLensEngine.buildGoogleTranslateIntents(
+            context = context,
+            text = "Bonjour le monde",
+            targetLangCode = "en",
+            sourceLangCodeHint = "fr"
+        )
+        assertTrue(intents.isNotEmpty())
+        val viewIntents = intents.filter { it.action == Intent.ACTION_VIEW && it.`package` != null }
+        assertTrue(
+            viewIntents.all { intent ->
+                !intent.getBooleanExtra("android.support.customtabs.extra.SEND_TO_EXTERNAL_HANDLER", true)
+            }
+        )
+        assertTrue(intents.any { it.action == Intent.ACTION_SEND && it.getStringExtra(Intent.EXTRA_TEXT) == "Bonjour le monde" })
+        assertTrue(intents.none { it.action == Intent.ACTION_PROCESS_TEXT })
+    }
+
+    @Test
     fun `lens word hit testing and range text joining work cleanly`() {
         val words = listOf(
             RecognizedTextWord(0, 0, 0, "Coffee", Rect(10, 10, 90, 40)),
@@ -278,6 +298,7 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("toggle_ocr_pack_manager_button").performScrollTo().performClick()
         composeRule.onNodeWithTag("tess_ocr_get_ara").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("tess_ocr_get_rus").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("auto_load_moe_switch").performScrollTo().assertIsDisplayed().performClick()
 
         composeRule.onNodeWithTag("open_zone_editor_button").performScrollTo().performClick()
         composeRule.onNodeWithTag("zone_editor_viewport").assertIsDisplayed()
@@ -533,5 +554,47 @@ class ExampleRobolectricTest {
             null,
             OcrAndLensEngine.getCachedTranslation("ja", "es", "東京駅へようこそ")
         )
+    }
+
+    @Test
+    fun `hebrew text beats hallucinated japanese katakana and resolves to he`() {
+        val hebrewBox = Rect(30, 120, 420, 165)
+        val candidates = listOf(
+            // ML Kit Japanese often hallucinates blocky Katakana/Kanji shapes on Hebrew glyphs
+            CandidateOcrLine(
+                expert = OcrExpertKind.MLKIT_JAPANESE,
+                text = "ロコユ 刀口",
+                boundingBox = hebrewBox,
+                words = listOf(CandidateOcrWord("ロコユ", hebrewBox)),
+                confidence = 90f
+            ),
+            CandidateOcrLine(
+                expert = OcrExpertKind.MLKIT_LATIN,
+                text = "7w 1n",
+                boundingBox = hebrewBox,
+                words = listOf(CandidateOcrWord("7w", hebrewBox)),
+                confidence = 65f
+            ),
+            CandidateOcrLine(
+                expert = OcrExpertKind.TESSERACT,
+                text = "שלום עולם",
+                boundingBox = hebrewBox,
+                words = listOf(CandidateOcrWord("שלום", hebrewBox)),
+                confidence = 64f
+            )
+        )
+
+        // Stage 1 Katakana hallucination without Hiragana must NOT mask the box before Tesseract runs
+        assertTrue(MoEOcrRouter.collectCleanStage1MaskRects(listOf(candidates[0])).isEmpty())
+
+        val fused = MoEOcrRouter.fuseMoECandidates(candidates)
+        assertEquals(1, fused.size)
+        assertEquals(OcrExpertKind.TESSERACT, fused[0].expert)
+        assertEquals("שלום עולם", fused[0].text)
+
+        assertEquals("he", OcrAndLensEngine.fastScriptLangHint("שלום עולם"))
+        assertEquals("he", OcrAndLensEngine.fastScriptLangHint("iPhone שלום"))
+        assertEquals("ja", OcrAndLensEngine.fastScriptLangHint("東京駅へようこそ"))
+        assertTrue(GestureZoneConfig().autoLoadMoEAfterLatin)
     }
 }

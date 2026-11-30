@@ -191,12 +191,21 @@ object OcrAndLensEngine {
         }
     }
 
-    fun prewarmMoEOnInvoke(context: Context, delayMs: Long = 160L) {
+    fun prewarmMoEOnInvoke(context: Context, delayMs: Long = 0L) {
         try {
             com.google.mlkit.common.sdkinternal.MlKitContext.initializeIfNeeded(context.applicationContext)
             MoEOcrRouter.prewarmMoEOnInvoke(context.applicationContext, delayMs)
         } catch (e: Throwable) {
             Log.w(TAG, "MoE invoke prewarm skipped: ${e.message}")
+        }
+    }
+
+    suspend fun awaitMoEWarmup(context: Context, delayMs: Long = 0L) {
+        try {
+            com.google.mlkit.common.sdkinternal.MlKitContext.initializeIfNeeded(context.applicationContext)
+            MoEOcrRouter.awaitMoEWarmup(context.applicationContext, delayMs)
+        } catch (e: Throwable) {
+            Log.w(TAG, "MoE await warmup skipped: ${e.message}")
         }
     }
 
@@ -335,7 +344,12 @@ object OcrAndLensEngine {
     }
 
     private fun resolveMlKitTag(langCode: String): String? {
-        val cleaned = langCode.trim()
+        val raw = langCode.trim()
+        val cleaned = if (raw.equals("iw", ignoreCase = true) || raw.startsWith("iw-", ignoreCase = true)) {
+            "he"
+        } else {
+            raw
+        }
         return TranslateLanguage.fromLanguageTag(cleaned)
             ?: TranslateLanguage.fromLanguageTag(cleaned.substringBefore("-"))
     }
@@ -768,9 +782,10 @@ object OcrAndLensEngine {
     suspend fun detectLanguageCode(text: String): String? = withContext(Dispatchers.Default) {
         val cleaned = cleanTextForLanguageId(text)
         if (cleaned.isBlank()) return@withContext null
+        fastScriptLangHint(cleaned)?.let { return@withContext it }
         try {
             val tag = languageIdentifier.identifyLanguage(cleaned).awaitTask()
-            if (tag == "und") null else tag
+            if (tag == "und") null else if (tag.equals("iw", ignoreCase = true)) "he" else tag
         } catch (e: Exception) {
             Log.e(TAG, "Language ID failed", e)
             null
@@ -1064,8 +1079,85 @@ object OcrAndLensEngine {
         }
     }
 
+    fun buildGoogleTranslateIntents(
+        context: Context,
+        text: String,
+        targetLangCode: String,
+        sourceLangCodeHint: String? = null
+    ): List<Intent> {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return emptyList()
+
+        val cleanSourceHint = sourceLangCodeHint
+            ?: fastScriptLangHint(cleanTextForLanguageId(trimmed))
+
+        val translateUri = buildGoogleTranslateWebUri(
+            text = trimmed,
+            targetLangCode = targetLangCode,
+            sourceLangCodeHint = cleanSourceHint
+        )
+
+        val candidates = mutableListOf<Intent>()
+        val browserCandidates = resolveCandidateBrowserPackages(context)
+
+        // 1. Prefer Custom Tab inside a Chromium/browser container with SEND_TO_EXTERNAL_HANDLER = false
+        // so Android Verified App Links NEVER hijack translate.google.com into the native Translate app
+        // (which drops ?sl=&tl=&text= and opens empty with default params).
+        for (browserPkg in browserCandidates) {
+            val customTabsExtras = android.os.Bundle().apply {
+                putBinder("android.support.customtabs.extra.SESSION", null)
+                putBoolean("android.support.customtabs.extra.SEND_TO_EXTERNAL_HANDLER", false)
+                putInt("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            }
+            candidates.add(
+                Intent(Intent.ACTION_VIEW, translateUri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    setPackage(browserPkg)
+                    putExtras(customTabsExtras)
+                    putExtra("android.support.customtabs.extra.SEND_TO_EXTERNAL_HANDLER", false)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+            )
+        }
+
+        // 2. If no browser resolves on device, fall back to ACTION_SEND (preserves text in Translate's input box;
+        // never use ACTION_PROCESS_TEXT with NEW_TASK because Translate drops EXTRA_PROCESS_TEXT from background services).
+        candidates.add(
+            Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, trimmed)
+                setPackage(GOOGLE_TRANSLATE_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+
+        val sl = normalizeTranslateWebLang(cleanSourceHint, fallback = "auto")
+        val tl = normalizeTranslateWebLang(targetLangCode, fallback = "en")
+        val mobileTranslateUri = Uri.Builder()
+            .scheme("https")
+            .authority("translate.google.com")
+            .path("/m/translate")
+            .appendQueryParameter("q", trimmed.take(1800))
+            .appendQueryParameter("sl", sl)
+            .appendQueryParameter("tl", tl)
+            .build()
+        candidates.add(
+            Intent(Intent.ACTION_VIEW, mobileTranslateUri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        candidates.add(
+            Intent(Intent.ACTION_VIEW, translateUri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        return candidates
+    }
+
     @Suppress("DEPRECATION")
-    private fun resolvePreferredBrowserPackage(context: Context): String? {
+    private fun resolveCandidateBrowserPackages(context: Context): List<String> {
         val pm = context.packageManager
         val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org/"))
             .addCategory(Intent.CATEGORY_BROWSABLE)
@@ -1078,10 +1170,16 @@ object OcrAndLensEngine {
                 !pkg.contains("resolver", ignoreCase = true)
         }
 
+        val resolved = LinkedHashSet<String>()
+
         val defaultMatch = pm.resolveActivity(probe, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
             ?.activityInfo?.packageName
-        if (isBrowserPkg(defaultMatch)) {
-            return defaultMatch
+        if (isBrowserPkg(defaultMatch) && defaultMatch != null) {
+            // Put Chromium-family browsers ahead of Firefox if both exist only when Firefox would bounce;
+            // otherwise keep defaultMatch first if it's known Chromium, or add after Chromium Custom Tab providers.
+            if (defaultMatch in CHROMIUM_CUSTOM_TAB_BROWSERS) {
+                resolved.add(defaultMatch)
+            }
         }
 
         val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
@@ -1089,20 +1187,35 @@ object OcrAndLensEngine {
         } else {
             android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
         }
-        val candidates = pm.queryIntentActivities(probe, flags)
+        val queryMatches = pm.queryIntentActivities(probe, flags)
             .mapNotNull { it.activityInfo?.packageName }
             .filter { isBrowserPkg(it) }
-        if (candidates.isNotEmpty()) {
-            return KNOWN_BROWSER_PACKAGES.firstOrNull { it in candidates } ?: candidates.first()
-        }
 
+        for (pkg in CHROMIUM_CUSTOM_TAB_BROWSERS) {
+            if (pkg in queryMatches) resolved.add(pkg)
+        }
+        if (isBrowserPkg(defaultMatch) && defaultMatch != null) {
+            resolved.add(defaultMatch)
+        }
         for (pkg in KNOWN_BROWSER_PACKAGES) {
-            val targetedProbe = Intent(probe).setPackage(pkg)
-            if (targetedProbe.resolveActivity(pm) != null) {
-                return pkg
+            if (pkg in queryMatches) resolved.add(pkg)
+        }
+        resolved.addAll(queryMatches)
+
+        if (resolved.isEmpty()) {
+            for (pkg in KNOWN_BROWSER_PACKAGES) {
+                val targetedProbe = Intent(probe).setPackage(pkg)
+                if (targetedProbe.resolveActivity(pm) != null) {
+                    resolved.add(pkg)
+                }
             }
         }
-        return null
+        return resolved.toList()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolvePreferredBrowserPackage(context: Context): String? {
+        return resolveCandidateBrowserPackages(context).firstOrNull()
     }
 
     fun launchGoogleTranslateFallback(
@@ -1111,85 +1224,28 @@ object OcrAndLensEngine {
         targetLangCode: String,
         sourceLangCodeHint: String? = null
     ): Boolean {
-        val trimmed = text.trim()
-        if (trimmed.isBlank()) return false
-
-        val cleanSourceHint = sourceLangCodeHint
-            ?: fastScriptLangHint(cleanTextForLanguageId(trimmed))
-
-        val translateUri = buildGoogleTranslateWebUri(
-            text = trimmed,
+        val candidates = buildGoogleTranslateIntents(
+            context = context,
+            text = text,
             targetLangCode = targetLangCode,
-            sourceLangCodeHint = cleanSourceHint
+            sourceLangCodeHint = sourceLangCodeHint
         )
+        if (candidates.isEmpty()) return false
 
-        // 1. Target an explicit browser package + Custom Tab overlay bundle so Android Verified
-        // App Links NEVER intercept translate.google.com into the native Translate app (which drops sl/tl/text).
-        val browserPkg = try {
-            resolvePreferredBrowserPackage(context)
-        } catch (_: Exception) {
-            null
-        }
-        if (browserPkg != null) {
-            try {
-                val customTabsExtras = android.os.Bundle().apply {
-                    putBinder("android.support.customtabs.extra.SESSION", null)
-                }
-                val browserIntent = Intent(Intent.ACTION_VIEW, translateUri).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    setPackage(browserPkg)
-                    putExtras(customTabsExtras)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(browserIntent)
-                return true
-            } catch (e: Exception) {
-                Log.w(TAG, "Browser-targeted Translate Web failed ($browserPkg): ${e.message}")
-            }
-        }
-
-        // 2. If Chrome/browsers aren't found cleanly, prefer native Translate PROCESS_TEXT / SEND
-        // rather than un-packaged ACTION_VIEW when Google Translate app is installed (so text isn't wiped).
         val pm = context.packageManager
-        try {
-            val processTextIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_PROCESS_TEXT, trimmed)
-                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
-                setPackage(GOOGLE_TRANSLATE_PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        for (intent in candidates) {
+            try {
+                if (intent.resolveActivity(pm) != null) {
+                    context.startActivity(intent)
+                    return true
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Translate candidate failed (${intent.action}/${intent.`package`}): ${e.message}")
             }
-            if (processTextIntent.resolveActivity(pm) != null) {
-                context.startActivity(processTextIntent)
-                return true
-            }
-
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, trimmed)
-                setPackage(GOOGLE_TRANSLATE_PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (sendIntent.resolveActivity(pm) != null) {
-                context.startActivity(sendIntent)
-                return true
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Google Translate PROCESS_TEXT/SEND failed: ${e.message}")
         }
-
-        // 3. Final generic VIEW fallback
         return try {
-            val webIntent = Intent(Intent.ACTION_VIEW, translateUri).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (webIntent.resolveActivity(pm) != null) {
-                context.startActivity(webIntent)
-                true
-            } else {
-                false
-            }
+            context.startActivity(candidates.first())
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open Google Translate", e)
             false
@@ -1209,16 +1265,26 @@ object OcrAndLensEngine {
     )
 
     private const val GOOGLE_QUICK_SEARCH_PACKAGE = "com.google.android.googlequicksearchbox"
-    private val KNOWN_BROWSER_PACKAGES = listOf(
+    private val CHROMIUM_CUSTOM_TAB_BROWSERS = listOf(
         "com.android.chrome",
         "com.chrome.beta",
         "com.chrome.dev",
         "com.brave.browser",
-        "org.mozilla.firefox",
         "com.sec.android.app.sbrowser",
         "com.microsoft.emmx",
+        "com.vivaldi.browser",
+        "org.cromite.cromite",
+        "app.vanadium.browser",
+        "com.kiwibrowser.browser",
         "com.opera.browser",
-        "com.duckduckgo.mobile.android"
+        "com.opera.gx"
+    )
+    private val KNOWN_BROWSER_PACKAGES = CHROMIUM_CUSTOM_TAB_BROWSERS + listOf(
+        "org.mozilla.firefox",
+        "org.mozilla.fenix",
+        "com.duckduckgo.mobile.android",
+        "com.mi.globalbrowser",
+        "com.heytap.browser"
     )
 
     private const val GOOGLE_TRANSLATE_PACKAGE = "com.google.android.apps.translate"
@@ -1231,7 +1297,10 @@ object OcrAndLensEngine {
                 .ifBlank { clean.uppercase(Locale.ROOT) }
     }
 
-    private fun fastScriptLangHint(text: String): String? {
+    internal fun fastScriptLangHint(text: String): String? {
+        var hebrew = 0
+        var greek = 0
+        var thai = 0
         var kana = 0
         var hangul = 0
         var arabic = 0
@@ -1242,19 +1311,25 @@ object OcrAndLensEngine {
         for (ch in text) {
             val c = ch.code
             when {
+                c in 0x0590..0x05FF || c in 0xFB1D..0xFB4F -> hebrew++
+                c in 0x0370..0x03FF || c in 0x1F00..0x1FFF -> greek++
+                c in 0x0E00..0x0E7F -> thai++
                 c in 0x3040..0x30FF -> kana++
                 c in 0xAC00..0xD7AF -> hangul++
                 c in 0x0600..0x06FF || c in 0x0750..0x077F -> arabic++
                 c in 0x0900..0x097F -> devanagari++
                 c in 0x4E00..0x9FFF || c in 0x3400..0x4DBF -> han++
                 c in 0x0400..0x04FF -> cyrillic++
-                ch.isLetter() && c < 0x0250 -> latin++
+                ch.isLetter() && (c in 0x0041..0x024F || c in 0x1E00..0x1EFF) -> latin++
             }
         }
         return when {
+            hebrew > 0 && hebrew >= maxOf(arabic, kana, hangul, devanagari) -> "he"
+            arabic > 0 && arabic >= maxOf(hebrew, kana, hangul, devanagari) -> "ar"
+            greek > 0 && latin == 0 -> "el"
+            thai > 0 -> "th"
             kana > 0 -> "ja"
             hangul > 0 -> "ko"
-            arabic > 0 -> "ar"
             devanagari > 0 -> "hi"
             han > 0 && latin == 0 -> "zh"
             cyrillic > 0 && text.length <= 5 -> "ru"

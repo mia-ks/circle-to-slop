@@ -31,6 +31,7 @@ class GestureConfigRepository(private val context: Context) {
         val AUTO_ANALYZE = booleanPreferencesKey("auto_analyze_on_lift")
         val TARGET_LANG = stringPreferencesKey("target_language")
         val SCRIPT_MODE = stringPreferencesKey("script_mode")
+        val AUTO_LOAD_MOE = booleanPreferencesKey("auto_load_moe_on_ready")
         val TRIGGER_ENABLED = booleanPreferencesKey("trigger_enabled")
     }
 
@@ -55,6 +56,7 @@ class GestureConfigRepository(private val context: Context) {
             prefs[Keys.AUTO_ANALYZE] = next.autoAnalyzeOnLift
             prefs[Keys.TARGET_LANG] = next.targetLanguageCode
             prefs[Keys.SCRIPT_MODE] = next.scriptMode.name
+            prefs[Keys.AUTO_LOAD_MOE] = next.autoLoadMoEAfterLatin
             prefs[Keys.TRIGGER_ENABLED] = next.triggerEnabled
         }
     }
@@ -90,6 +92,7 @@ class GestureConfigRepository(private val context: Context) {
             autoAnalyzeOnLift = prefs[Keys.AUTO_ANALYZE] ?: true,
             targetLanguageCode = prefs[Keys.TARGET_LANG] ?: "en",
             scriptMode = scriptMode,
+            autoLoadMoEAfterLatin = prefs[Keys.AUTO_LOAD_MOE] ?: true,
             triggerEnabled = prefs[Keys.TRIGGER_ENABLED] ?: true
         )
     }

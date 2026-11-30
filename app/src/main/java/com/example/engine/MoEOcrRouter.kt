@@ -29,6 +29,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -172,6 +173,9 @@ object MoEOcrRouter {
     @Volatile
     private var hasRefreshedMlKitModules = false
 
+    @Volatile
+    private var moeWarmupJob: Job? = null
+
     /**
      * Lightweight startup/service-connect warmup: refreshes pack metadata and keeps only
      * the bundled Latin recognizer ready without allocating heavy MoE weights in RAM.
@@ -206,11 +210,13 @@ object MoEOcrRouter {
      * in parallel and initializes native Tesseract LSTM weights in the background after yielding
      * to Latin Fast, without running OCR on the captured screen until MoE or Translate is requested.
      */
-    fun prewarmMoEOnInvoke(context: Context, delayMs: Long = 120L) {
+    fun prewarmMoEOnInvoke(context: Context, delayMs: Long = 0L): Job? {
         val appCtx = context.applicationContext
-        if (isMoEWarmedUp || isMoEPrewarming) return
+        val currentJob = moeWarmupJob
+        if (isMoEWarmedUp) return null
+        if (isMoEPrewarming && currentJob != null && currentJob.isActive) return currentJob
         isMoEPrewarming = true
-        routerScope.launch {
+        val job = routerScope.launch {
             try {
                 if (delayMs > 0L) {
                     delay(delayMs)
@@ -281,6 +287,14 @@ object MoEOcrRouter {
                 isMoEPrewarming = false
             }
         }
+        moeWarmupJob = job
+        return job
+    }
+
+    suspend fun awaitMoEWarmup(context: Context, delayMs: Long = 0L) {
+        if (isMoEWarmedUp) return
+        val job = prewarmMoEOnInvoke(context, delayMs = delayMs)
+        job?.join()
     }
 
     fun prewarm(context: Context) {
@@ -633,6 +647,7 @@ object MoEOcrRouter {
                 cachedTessApi?.recycle()
                 cachedTessApi = null
                 cachedTessLangCombo = null
+                isMoEWarmedUp = false
             }
             val file = File(File(appCtx.filesDir, "tessdata"), "$cleanCode.traineddata")
             if (file.exists()) {
@@ -802,10 +817,19 @@ object MoEOcrRouter {
                 cand.confidence >= 84f &&
                 isStrongCleanLatinLine(cand) &&
                 cand.text.length >= 4
+            // Only mask non-Latin CJK/Devanagari when clearly genuine (Hiragana, Hangul, Devanagari, or dense pure Han >= 3)
+            // so Katakana-without-Hiragana or short stroke hallucinations on Hebrew/Arabic never hide text from Tesseract.
             val isCleanCjk = cand.expert != OcrExpertKind.MLKIT_LATIN &&
                 cand.expert != OcrExpertKind.TESSERACT &&
                 cand.confidence >= 80f &&
-                (stats.kanaCount + stats.hanCount + stats.hangulCount + stats.devanagariCount) >= 2
+                stats.symbolGarbageCount == 0 &&
+                stats.latinLetterCount == 0 &&
+                (
+                    stats.hiraganaCount >= 2 ||
+                        stats.hangulCount >= 2 ||
+                        stats.devanagariCount >= 2 ||
+                        (stats.hanCount >= 3 && stats.katakanaCount == 0)
+                    )
             if (isCleanLatin || isCleanCjk) cand.boundingBox else null
         }
     }
@@ -1029,7 +1053,15 @@ object MoEOcrRouter {
                     val lText = iter.getUTF8Text(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE)?.trim().orEmpty()
                     val lBox = iter.getBoundingBox(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE)
                     val lConf = iter.confidence(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE)
-                    if (lText.isNotEmpty() && lBox != null && lBox.size >= 4 && lConf >= 48f) {
+                    val lStats = if (lText.isNotEmpty()) analyzeScriptStats(lText) else null
+                    val minLineConf = if (lStats != null &&
+                        (lStats.hebrewCount + lStats.arabicCount + lStats.cyrillicCount + lStats.greekCount + lStats.thaiCount) >= 2
+                    ) {
+                        38f
+                    } else {
+                        48f
+                    }
+                    if (lText.isNotEmpty() && lBox != null && lBox.size >= 4 && lConf >= minLineConf) {
                         val rect = rescaleRect(Rect(lBox[0], lBox[1], lBox[2], lBox[3]), scaleBack)
                         if (rect.width() > 4 && rect.height() > 6 && lText.any { it.isLetterOrDigit() }) {
                             val lineWords = words
@@ -1071,12 +1103,58 @@ object MoEOcrRouter {
         val cleanLatinLines = nonBlank.filter {
             it.expert == OcrExpertKind.MLKIT_LATIN && isStrongCleanLatinLine(it)
         }
+        val strongTesseractNonLatinLines = nonBlank.filter { cand ->
+            if (cand.expert != OcrExpertKind.TESSERACT || cand.confidence < 55f) return@filter false
+            val stats = analyzeScriptStats(cand.text)
+            val total = stats.totalLetters
+            if (total <= 0) return@filter false
+            val nonLatinCount = maxOf(stats.hebrewCount, stats.arabicCount, stats.greekCount, stats.thaiCount)
+            nonLatinCount >= 2 && (nonLatinCount.toFloat() / total) >= 0.72f
+        }
 
         val filtered = nonBlank.filter { cand ->
+            if (cand.expert == OcrExpertKind.MLKIT_JAPANESE ||
+                cand.expert == OcrExpertKind.MLKIT_CHINESE ||
+                cand.expert == OcrExpertKind.MLKIT_KOREAN
+            ) {
+                val stats = analyzeScriptStats(cand.text)
+                val overlappingStrongTess = strongTesseractNonLatinLines.firstOrNull { tessLine ->
+                    linesOverlapSignificantly(tessLine.boundingBox, cand.boundingBox)
+                }
+                if (overlappingStrongTess != null) {
+                    val overwhelmingGenuineCjk = (stats.hiraganaCount >= 2 ||
+                        stats.hangulCount >= 2 ||
+                        ((stats.kanaCount + stats.hanCount + stats.hangulCount) >= 5 &&
+                            cand.confidence >= 84f &&
+                            stats.symbolGarbageCount == 0))
+                    if (!overwhelmingGenuineCjk) {
+                        return@filter false
+                    }
+                }
+                return@filter true
+            }
+
             if (cand.expert != OcrExpertKind.TESSERACT) return@filter true
             val stats = analyzeScriptStats(cand.text)
             // Discard Tesseract tokens mixing Latin & Cyrillic letters inside the same word (homoglyph noise)
             if (stats.hasMixedLatinCyrillicWord) return@filter false
+
+            val nonLatinDominantCount = maxOf(stats.arabicCount, stats.hebrewCount, stats.greekCount, stats.thaiCount)
+            if (nonLatinDominantCount > stats.cyrillicCount && nonLatinDominantCount > 0) {
+                val purity = if (stats.totalLetters > 0) {
+                    nonLatinDominantCount.toFloat() / stats.totalLetters
+                } else {
+                    0f
+                }
+                if (purity < 0.62f) return@filter false
+                val overlappingCleanLatin = cleanLatinLines.firstOrNull { latinLine ->
+                    linesOverlapSignificantly(latinLine.boundingBox, cand.boundingBox)
+                }
+                if (overlappingCleanLatin != null && overlappingCleanLatin.confidence >= 88f && cand.confidence < 78f) {
+                    return@filter false
+                }
+                return@filter true
+            }
 
             val isCyrillicDominant = stats.cyrillicCount > stats.arabicCount && stats.cyrillicCount > 0
             if (!isCyrillicDominant) return@filter true
@@ -1134,50 +1212,78 @@ object MoEOcrRouter {
 
     private data class ScriptStats(
         val arabicCount: Int = 0,
+        val hebrewCount: Int = 0,
+        val greekCount: Int = 0,
+        val thaiCount: Int = 0,
         val cyrillicCount: Int = 0,
         val distinctiveCyrillicCount: Int = 0,
+        val hiraganaCount: Int = 0,
+        val katakanaCount: Int = 0,
         val kanaCount: Int = 0,
         val hangulCount: Int = 0,
         val devanagariCount: Int = 0,
         val hanCount: Int = 0,
         val latinLetterCount: Int = 0,
+        val otherScriptCount: Int = 0,
         val digitCount: Int = 0,
         val symbolGarbageCount: Int = 0,
         val hasMixedLatinCyrillicWord: Boolean = false
     ) {
         val totalLetters: Int
-            get() = arabicCount + cyrillicCount + kanaCount + hangulCount + devanagariCount + hanCount + latinLetterCount
+            get() = arabicCount + hebrewCount + greekCount + thaiCount +
+                cyrillicCount + kanaCount + hangulCount + devanagariCount + hanCount +
+                latinLetterCount + otherScriptCount
     }
 
     private fun analyzeScriptStats(text: String): ScriptStats {
         var arabicCount = 0
+        var hebrewCount = 0
+        var greekCount = 0
+        var thaiCount = 0
         var cyrillicCount = 0
         var distinctiveCyrillicCount = 0
+        var hiraganaCount = 0
+        var katakanaCount = 0
         var kanaCount = 0
         var hangulCount = 0
         var devanagariCount = 0
         var hanCount = 0
         var latinLetterCount = 0
+        var otherScriptCount = 0
         var digitCount = 0
         var symbolGarbageCount = 0
 
         for (ch in text) {
             val c = ch.code
             when {
+                c in 0x0590..0x05FF || c in 0xFB1D..0xFB4F -> {
+                    // Hebrew letters (exclude niqqud/punctuation from letter count, don't penalize niqqud as garbage)
+                    if (ch.isLetter()) hebrewCount++
+                }
                 c in 0x0600..0x06FF || c in 0x0750..0x077F -> arabicCount++
+                c in 0x0370..0x03FF || c in 0x1F00..0x1FFF -> if (ch.isLetter()) greekCount++
+                c in 0x0E00..0x0E7F -> if (ch.isLetter()) thaiCount++
                 c in 0x0400..0x04FF -> {
                     cyrillicCount++
                     if (ch !in CYRILLIC_LATIN_HOMOGLYPHS) {
                         distinctiveCyrillicCount++
                     }
                 }
-                c in 0x3040..0x30FF -> kanaCount++
+                c in 0x3040..0x309F -> {
+                    hiraganaCount++
+                    kanaCount++
+                }
+                c in 0x30A0..0x30FF -> {
+                    katakanaCount++
+                    kanaCount++
+                }
                 c in 0xAC00..0xD7AF -> hangulCount++
                 c in 0x0900..0x097F -> devanagariCount++
                 c in 0x4E00..0x9FFF || c in 0x3400..0x4DBF -> hanCount++
-                ch.isLetter() -> latinLetterCount++
+                ch.isLetter() && (c in 0x0041..0x024F || c in 0x1E00..0x1EFF) -> latinLetterCount++
+                ch.isLetter() -> otherScriptCount++
                 ch.isDigit() -> digitCount++
-                !ch.isWhitespace() && ch !in ".,:;!?-_/()€¥$£%·&+'\"<>@#•–—«»°→←↑↓" -> symbolGarbageCount++
+                !ch.isWhitespace() && ch !in ".,:;!?-_/()€¥$£₪%·&+'\"<>@#•–—«»°→←↑↓׳״־" -> symbolGarbageCount++
             }
         }
 
@@ -1186,7 +1292,7 @@ object MoEOcrRouter {
             var hasCyrillic = false
             for (ch in token) {
                 if (ch.code in 0x0400..0x04FF) hasCyrillic = true
-                else if (ch.isLetter() && ch.code < 0x0250) hasLatin = true
+                else if (ch.isLetter() && (ch.code in 0x0041..0x024F || ch.code in 0x1E00..0x1EFF)) hasLatin = true
                 if (hasLatin && hasCyrillic) break
             }
             hasLatin && hasCyrillic
@@ -1194,13 +1300,19 @@ object MoEOcrRouter {
 
         return ScriptStats(
             arabicCount = arabicCount,
+            hebrewCount = hebrewCount,
+            greekCount = greekCount,
+            thaiCount = thaiCount,
             cyrillicCount = cyrillicCount,
             distinctiveCyrillicCount = distinctiveCyrillicCount,
+            hiraganaCount = hiraganaCount,
+            katakanaCount = katakanaCount,
             kanaCount = kanaCount,
             hangulCount = hangulCount,
             devanagariCount = devanagariCount,
             hanCount = hanCount,
             latinLetterCount = latinLetterCount,
+            otherScriptCount = otherScriptCount,
             digitCount = digitCount,
             symbolGarbageCount = symbolGarbageCount,
             hasMixedLatinCyrillicWord = mixedWord
@@ -1282,10 +1394,16 @@ object MoEOcrRouter {
         val scriptAffinity = when (candidate.expert) {
             OcrExpertKind.TESSERACT -> {
                 val arabicRatio = if (totalLetters > 0) stats.arabicCount.toFloat() / totalLetters else 0f
+                val hebrewRatio = if (totalLetters > 0) stats.hebrewCount.toFloat() / totalLetters else 0f
+                val greekRatio = if (totalLetters > 0) stats.greekCount.toFloat() / totalLetters else 0f
+                val thaiRatio = if (totalLetters > 0) stats.thaiCount.toFloat() / totalLetters else 0f
                 val cyrillicRatio = if (totalLetters > 0) stats.cyrillicCount.toFloat() / totalLetters else 0f
                 when {
                     stats.hasMixedLatinCyrillicWord -> 10f
-                    stats.arabicCount > 0 && arabicRatio >= 0.60f -> 76f + stats.arabicCount * 2f
+                    stats.hebrewCount > 0 && hebrewRatio >= 0.60f -> 82f + stats.hebrewCount * 2f
+                    stats.arabicCount > 0 && arabicRatio >= 0.60f -> 78f + stats.arabicCount * 2f
+                    stats.greekCount > 0 && greekRatio >= 0.60f -> 78f + stats.greekCount * 2f
+                    stats.thaiCount > 0 && thaiRatio >= 0.60f -> 78f + stats.thaiCount * 2f
                     stats.cyrillicCount > 0 && cyrillicRatio >= 0.78f && candidate.confidence >= 68f ->
                         68f + stats.distinctiveCyrillicCount * 2.2f
                     stats.cyrillicCount > 0 -> 34f
@@ -1294,21 +1412,26 @@ object MoEOcrRouter {
                 }
             }
             OcrExpertKind.MLKIT_JAPANESE -> when {
-                stats.kanaCount > 0 -> 80f + stats.kanaCount * 2f
-                stats.hanCount > 0 -> 62f + stats.hanCount
-                else -> 40f
+                stats.hiraganaCount > 0 -> 82f + (stats.kanaCount + stats.hanCount) * 2f
+                stats.kanaCount >= 2 && stats.latinLetterCount == 0 && stats.symbolGarbageCount == 0 ->
+                    74f + stats.kanaCount * 1.8f
+                stats.hanCount >= 2 && stats.symbolGarbageCount == 0 ->
+                    64f + stats.hanCount * 1.4f
+                stats.kanaCount > 0 || stats.hanCount > 0 ->
+                    44f + stats.kanaCount + stats.hanCount
+                else -> 24f
             }
             OcrExpertKind.MLKIT_CHINESE -> when {
                 stats.hanCount > 0 && stats.kanaCount == 0 -> 70f + stats.hanCount
-                else -> 38f
+                else -> 24f
             }
             OcrExpertKind.MLKIT_KOREAN -> when {
                 stats.hangulCount > 0 -> 80f + stats.hangulCount * 2f
-                else -> 38f
+                else -> 24f
             }
             OcrExpertKind.MLKIT_DEVANAGARI -> when {
                 stats.devanagariCount > 0 -> 80f + stats.devanagariCount * 2f
-                else -> 38f
+                else -> 24f
             }
             OcrExpertKind.MLKIT_LATIN -> when {
                 isStrongCleanLatinLine(candidate) -> 68f

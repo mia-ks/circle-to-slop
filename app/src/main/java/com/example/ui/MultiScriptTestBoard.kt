@@ -80,6 +80,13 @@ private val MultiScriptSamples = listOf(
         detail = "Скоростной поезд отправляется через десять минут"
     ),
     ScriptBoardEntry(
+        tag = "HE · עברית",
+        accent = Color(0xFF60A5FA),
+        headline = "תחנת תל אביב · רציף 3",
+        detail = "רכבת האקספרס תצא בזמן בעוד עשר דקות",
+        isDarkCard = false
+    ),
+    ScriptBoardEntry(
         tag = "HI · देवनागरी",
         accent = Color(0xFFFB923C),
         headline = "नई दिल्ली रेलवे स्टेशन · गेट 7",

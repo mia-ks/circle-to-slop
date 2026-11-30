@@ -67,7 +67,8 @@ val SupportedTargetLanguages = listOf(
     TranslateLanguageOption("pt", "Portuguese", "PT"),
     TranslateLanguageOption("ru", "Russian", "RU"),
     TranslateLanguageOption("ar", "Arabic", "AR"),
-    TranslateLanguageOption("hi", "Hindi", "HI")
+    TranslateLanguageOption("hi", "Hindi", "HI"),
+    TranslateLanguageOption("he", "Hebrew", "HE")
 )
 
 data class GestureZoneConfig(
@@ -84,6 +85,7 @@ data class GestureZoneConfig(
     val autoAnalyzeOnLift: Boolean = true,
     val targetLanguageCode: String = "en",
     val scriptMode: OcrScriptMode = OcrScriptMode.AUTO_MOE,
+    val autoLoadMoEAfterLatin: Boolean = true,
     val triggerEnabled: Boolean = true
 ) {
     fun summaryLine(): String {

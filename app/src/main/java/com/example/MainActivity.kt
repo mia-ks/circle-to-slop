@@ -93,6 +93,7 @@ fun QuickCircleApp(
                 onToggleHaptic = viewModel::setHapticFeedback,
                 onSelectTargetLanguage = viewModel::setTargetLanguage,
                 onSelectScriptMode = viewModel::setScriptMode,
+                onToggleAutoLoadMoE = viewModel::setAutoLoadMoEAfterLatin,
                 onDownloadLanguagePack = viewModel::downloadLanguagePack,
                 onDeleteLanguagePack = viewModel::deleteLanguagePack,
                 onDownloadMlKitOcrScript = viewModel::downloadMlKitOcrScript,

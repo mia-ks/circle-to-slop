@@ -30,7 +30,9 @@ jobs:
 
       - name: Compute Monotonic Version Code
         run: |
-          CI_VERSION_CODE=$(( ($(date -u +%s) - 1767225600) + 100000 ))
+          RAW_CODE=$(( $(date -u +%s) - 1704067200 ))
+          if [ "$RAW_CODE" -lt 100000 ]; then RAW_CODE=100000; fi
+          CI_VERSION_CODE=$RAW_CODE
           echo "CI_VERSION_CODE=$CI_VERSION_CODE" >> "$GITHUB_ENV"
           echo "Computed monotonic versionCode: $CI_VERSION_CODE"
 
@@ -77,7 +79,9 @@ jobs:
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           "$BUILD_TOOLS_DIR/apksigner" verify --print-certs -v "$APK_PATH"
-          "$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH" | grep -E "package:|sdkVersion:|targetSdkVersion:"
+          BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH")
+          echo "$BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:"
+          echo "$BADGING" | grep -qE "versionCode='[1-9][0-9]*'" || { echo "Invalid versionCode!"; exit 1; }
 
       - name: Publish Pure APK to GitHub Releases
         env:

@@ -109,6 +109,7 @@ fun DashboardScreen(
     onToggleHaptic: (Boolean) -> Unit,
     onSelectTargetLanguage: (String) -> Unit,
     onSelectScriptMode: (OcrScriptMode) -> Unit,
+    onToggleAutoLoadMoE: (Boolean) -> Unit = {},
     onDownloadLanguagePack: (String) -> Unit,
     onDeleteLanguagePack: (String) -> Unit,
     onDownloadMlKitOcrScript: (String) -> Unit,
@@ -1151,6 +1152,47 @@ fun DashboardScreen(
                                     }
                                 }
                             }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable { onToggleAutoLoadMoE(!config.autoLoadMoEAfterLatin) }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp)
+                            ) {
+                                Text(
+                                    text = "Auto-load MoE",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Auto-warm on touch & run MoE once ready",
+                                    fontFamily = InterFamily,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = config.autoLoadMoEAfterLatin,
+                                onCheckedChange = onToggleAutoLoadMoE,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("auto_load_moe_switch")
+                            )
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))

@@ -139,4 +139,29 @@ class OverlayUxTest {
         composeRule.onNodeWithTag("live_hud_stop_button").performClick()
         assertTrue(stopped)
     }
+
+    @Test
+    fun `overlay supports autoLoadMoEAfterLatin enabled while keeping bottom right dock intact`() {
+        val dummyBitmap = Bitmap.createBitmap(400, 800, Bitmap.Config.ARGB_8888)
+        composeRule.setContent {
+            QuickCircleTheme(darkTheme = true) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    MinimalCircleOverlay(
+                        screenshotBitmap = dummyBitmap,
+                        scriptMode = OcrScriptMode.AUTO_MOE,
+                        initialTargetLanguageCode = "en",
+                        hapticEnabled = false,
+                        autoLoadMoEAfterLatin = true,
+                        onTargetLanguageChanged = {},
+                        onDismiss = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("overlay_moe_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("overlay_inline_translate_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("overlay_status_pill").assertDoesNotExist()
+    }
 }

@@ -113,7 +113,8 @@ fun SandboxScreen(
     }
 
     fun captureSandboxAndLaunch() {
-        OcrAndLensEngine.prewarmMoEOnInvoke(context)
+        OcrAndLensEngine.prewarmLatin(context)
+        OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
         if (config.hapticFeedback) {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }
@@ -290,6 +291,8 @@ fun SandboxScreen(
                         .pointerInput(config.triggerMode, config.anchor) {
                             detectTapGestures(
                                 onPress = {
+                                    OcrAndLensEngine.prewarmLatin(context)
+                                    OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
                                     if (config.triggerMode == TriggerMode.SHORT_HOLD) {
                                         val r = Runnable { captureSandboxAndLaunch() }
                                         mainHandler.postDelayed(r, 150L)
@@ -383,6 +386,7 @@ fun SandboxScreen(
                 scriptMode = config.scriptMode,
                 initialTargetLanguageCode = config.targetLanguageCode,
                 hapticEnabled = config.hapticFeedback,
+                autoLoadMoEAfterLatin = config.autoLoadMoEAfterLatin,
                 onTargetLanguageChanged = onSetTargetLanguage,
                 onDismiss = { overlayBitmap = null }
             )

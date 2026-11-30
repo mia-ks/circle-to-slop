@@ -357,6 +357,7 @@ fun MinimalCircleOverlay(
     scriptMode: OcrScriptMode,
     initialTargetLanguageCode: String,
     hapticEnabled: Boolean,
+    autoLoadMoEAfterLatin: Boolean = true,
     onTargetLanguageChanged: (String) -> Unit,
     onDismiss: () -> Unit,
     onExternalActionLaunched: () -> Unit = {},
@@ -423,26 +424,6 @@ fun MinimalCircleOverlay(
     val packStatuses by OcrAndLensEngine.packStatusFlow.collectAsState()
     val hasGoogleTranslateApp = remember(context) {
         OcrAndLensEngine.isGoogleTranslateAppInstalled(context)
-    }
-
-    // Ultra-fast Latin first pass (~80-160ms), then warm MoE weights asynchronously in background without running MoE OCR yet
-    LaunchedEffect(screenshotBitmap) {
-        isScanningInitialWords = true
-        isRunningMoE = false
-        isMoEApplied = false
-        hasEnrichedInline = false
-        pendingRefinedAnalysis = null
-        OcrAndLensEngine.prewarmLatin(context)
-        val fastLatin = OcrAndLensEngine.analyzeFullScreenFastLatin(screenshotBitmap)
-        if (!isMoEApplied && !isRunningMoE) {
-            if (selection !is SelectionGeometry.LensWords && !isDraggingTextHandle) {
-                screenAnalysis = fastLatin
-            } else {
-                pendingRefinedAnalysis = fastLatin
-            }
-        }
-        isScanningInitialWords = false
-        OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
     }
 
     // Clear copied indicator quickly
@@ -680,6 +661,32 @@ fun MinimalCircleOverlay(
         }
     }
 
+    // Ultra-fast Latin first pass (~80-160ms), while MoE warms in parallel and auto-runs once ready
+    LaunchedEffect(screenshotBitmap) {
+        isScanningInitialWords = true
+        isRunningMoE = false
+        isMoEApplied = false
+        hasEnrichedInline = false
+        pendingRefinedAnalysis = null
+        OcrAndLensEngine.prewarmLatin(context)
+        OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
+        val fastLatin = OcrAndLensEngine.analyzeFullScreenFastLatin(screenshotBitmap)
+        if (!isMoEApplied && !isRunningMoE) {
+            if (selection !is SelectionGeometry.LensWords && !isDraggingTextHandle) {
+                screenAnalysis = fastLatin
+            } else {
+                pendingRefinedAnalysis = fastLatin
+            }
+        }
+        isScanningInitialWords = false
+        if (autoLoadMoEAfterLatin) {
+            OcrAndLensEngine.awaitMoEWarmup(context, delayMs = 0L)
+            if (!isMoEApplied && !isRunningMoE && !isInlineTranslateMode) {
+                triggerMoEScan()
+            }
+        }
+    }
+
     fun activateInlineTranslateMode() {
         isInlineTranslateMode = true
         showOriginalScreen = false
@@ -889,7 +896,7 @@ fun MinimalCircleOverlay(
                 if ((activeSel == null || activeSel is SelectionGeometry.LensWords) && fullScreenWords.isNotEmpty()) {
                     val sx = size.width / screenshotBitmap.width
                     val sy = size.height / screenshotBitmap.height
-                    val selectedRange = (activeSel as? SelectionGeometry.LensWords)?.range
+                    val selectedRange = activeSel?.range
                     val padX = 2.dp.toPx()
                     val padY = 1.dp.toPx()
                     val wordCorner = 4.dp.toPx()
