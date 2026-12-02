@@ -401,6 +401,17 @@ fun InlineTranslatedBlocksLayer(
             val padH = with(density) { 4.dp.toPx() }
             val padV = with(density) { 2.dp.toPx() }
 
+            val activeBoxes = blocks.mapNotNull { b ->
+                val st = translationState.blockStates[b.id]
+                if (st == null || st == InlineBlockStatus.SameLanguage) null
+                else b.id to Rect(
+                    (b.boundingBox.left * sx - padH).roundToInt(),
+                    (b.boundingBox.top * sy - padV).roundToInt(),
+                    (b.boundingBox.right * sx + padH).roundToInt(),
+                    (b.boundingBox.bottom * sy + padV).roundToInt()
+                )
+            }
+
             for (block in blocks) {
                 val status = translationState.blockStates[block.id] ?: continue
                 if (status == InlineBlockStatus.SameLanguage) continue
@@ -451,40 +462,89 @@ fun InlineTranslatedBlocksLayer(
 
                 when (status) {
                     is InlineBlockStatus.Translated -> {
-                        // Fit font size cleanly to original box dimensions without clipping
-                        val fittedSp = remember(status.text, boxW, boxH, block.averageLineHeightPx, sy) {
-                            val baseSp = with(density) {
-                                (block.averageLineHeightPx * sy * 0.76f).toSp().value
-                            }.coerceIn(10f, 34f)
-                            val innerW = (boxW - padH * 1.5f).roundToInt().coerceAtLeast(12)
-                            val innerH = (boxH - padV).roundToInt().coerceAtLeast(10)
-
-                            var candidate = baseSp
-                            while (candidate > 8.5f) {
-                                val layout = textMeasurer.measure(
-                                    text = status.text,
-                                    style = TextStyle(
-                                        fontFamily = InterFamily,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = candidate.sp,
-                                        lineHeight = (candidate * 1.18f).sp
-                                    ),
-                                    constraints = Constraints(maxWidth = innerW)
-                                )
-                                if (layout.size.height <= innerH && !layout.hasVisualOverflow) {
-                                    break
-                                }
-                                candidate -= 1.0f
+                        val myBottom = top + boxH
+                        val myRight = left + boxW
+                        val maxCanvasRoom = (canvasH - myBottom - padV).coerceAtLeast(0f)
+                        val maxExpansionCap = max(block.averageLineHeightPx * sy * 2.5f, boxH * 0.65f)
+                        var safeExtraBottom = min(maxCanvasRoom, maxExpansionCap)
+                        for ((otherId, otherRect) in activeBoxes) {
+                            if (otherId == block.id) continue
+                            val xOverlap = min(myRight, otherRect.right.toFloat()) - max(left, otherRect.left.toFloat())
+                            if (xOverlap > padH && otherRect.top >= myBottom - 4f) {
+                                val gap = (otherRect.top - myBottom - padV).coerceAtLeast(0f)
+                                if (gap < safeExtraBottom) safeExtraBottom = gap
                             }
-                            candidate.coerceAtLeast(8.5f)
                         }
 
+                        // Fit font size cleanly; expand vertically into empty space below before cramping multiline blocks
+                        val (fittedSp, fittedBoxH) = remember(status.text, boxW, boxH, safeExtraBottom, block.averageLineHeightPx, sy) {
+                            val baseSp = with(density) {
+                                (block.averageLineHeightPx * sy * 0.78f).toSp().value
+                            }.coerceIn(10f, 34f)
+                            val innerW = (boxW - padH * 1.5f).roundToInt().coerceAtLeast(12)
+                            val baseInnerH = (boxH - padV * 1.5f).roundToInt().coerceAtLeast(10)
+                            val minComfortSp = if (block.lineCount >= 2 || status.text.length >= 24) 9.5f else 8.5f
+
+                            fun measureAt(sp: Float) = textMeasurer.measure(
+                                text = status.text,
+                                style = TextStyle(
+                                    fontFamily = InterFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = sp.sp,
+                                    lineHeight = (sp * 1.18f).sp
+                                ),
+                                constraints = Constraints(maxWidth = innerW)
+                            )
+
+                            var candidate = baseSp
+                            var fitsBase = false
+                            while (candidate >= minComfortSp) {
+                                val layout = measureAt(candidate)
+                                if (layout.size.height <= baseInnerH && !layout.hasVisualOverflow) {
+                                    fitsBase = true
+                                    break
+                                }
+                                candidate -= 0.75f
+                            }
+
+                            if (fitsBase) {
+                                candidate.coerceAtLeast(minComfortSp) to boxH
+                            } else {
+                                val expandedMaxH = boxH + safeExtraBottom
+                                val expandedInnerH = (expandedMaxH - padV * 1.5f).roundToInt().coerceAtLeast(baseInnerH)
+                                // Try readable size inside expanded headroom first
+                                var sp = candidate.coerceAtLeast(minComfortSp)
+                                val comfortLayout = measureAt(sp)
+                                if (comfortLayout.size.height <= expandedInnerH && !comfortLayout.hasVisualOverflow) {
+                                    val neededBoxH = max(boxH, comfortLayout.size.height + padV * 2.2f)
+                                        .coerceAtMost(expandedMaxH)
+                                    sp to neededBoxH
+                                } else {
+                                    // Shrink further down to 7.5f inside expanded bounds
+                                    var shrunk = sp
+                                    while (shrunk > 7.5f) {
+                                        val layout = measureAt(shrunk)
+                                        if (layout.size.height <= expandedInnerH && !layout.hasVisualOverflow) {
+                                            break
+                                        }
+                                        shrunk -= 0.75f
+                                    }
+                                    val finalSp = shrunk.coerceAtLeast(7.5f)
+                                    val finalLayout = measureAt(finalSp)
+                                    val neededBoxH = max(boxH, finalLayout.size.height + padV * 2.2f)
+                                        .coerceAtMost(expandedMaxH)
+                                    finalSp to neededBoxH
+                                }
+                            }
+                        }
+
+                        val isMultiLineRender = block.lineCount >= 2 || status.text.contains('\n') || fittedBoxH > boxH + 2f
                         Box(
                             modifier = Modifier
                                 .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
                                 .size(
                                     width = with(density) { boxW.toDp() },
-                                    height = with(density) { boxH.toDp() }
+                                    height = with(density) { fittedBoxH.toDp() }
                                 )
                                 .then(perspectiveModifier)
                                 .clip(RoundedCornerShape(6.dp))
@@ -503,7 +563,7 @@ fun InlineTranslatedBlocksLayer(
                                 .clickable { onBlockTapped(block, status) }
                                 .padding(horizontal = 4.dp, vertical = 2.dp)
                                 .testTag("inline_translated_block_${block.id}"),
-                            contentAlignment = Alignment.CenterStart
+                            contentAlignment = if (isMultiLineRender) Alignment.TopStart else Alignment.CenterStart
                         ) {
                             Text(
                                 text = status.text,

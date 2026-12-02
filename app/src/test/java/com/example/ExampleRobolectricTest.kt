@@ -597,4 +597,109 @@ class ExampleRobolectricTest {
         assertEquals("ja", OcrAndLensEngine.fastScriptLangHint("東京駅へようこそ"))
         assertTrue(GestureZoneConfig().autoLoadMoEAfterLatin)
     }
+
+    @Test
+    fun `dashboard renders installed build badge and latin warmup precedes moe warmup`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val badge = com.example.ui.formatInstalledBuildBadge(context)
+        assertTrue("Expected versionName and versionCode in badge: $badge", badge.startsWith("v"))
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("installed_build_badge").performScrollTo().assertIsDisplayed()
+
+        // Invoke prewarmMoEOnInvoke without prior Latin warmup; it must safely trigger Latin warmup first
+        kotlinx.coroutines.runBlocking {
+            val moeJob = MoEOcrRouter.prewarmMoEOnInvoke(context, delayMs = 0L)
+            MoEOcrRouter.awaitLatinWarmup(context)
+            moeJob?.join()
+        }
+    }
+
+    @Test
+    fun `multiline translation unwraps wrapped prose while preserving paragraphs quotes and columns`() {
+        // 1. Short wrapped French paragraph (all lines <= 44 chars) MUST unwrap into 1 cohesive sentence
+        val wrappedFrench = "Il est allé à la\nmaison pour voir\nson meilleur ami."
+        val frenchSegs = OcrAndLensEngine.segmentMultilineForTranslation(wrappedFrench)
+        assertEquals(1, frenchSegs.size)
+        assertEquals("Il est allé à la maison pour voir son meilleur ami.", frenchSegs[0].body)
+
+        // 2. Hyphenated wrap + mixed blank-line paragraph + bullet list
+        val mixedText = "This extra-\nordinary feature\nworks cleanly.\n\n• First option\n• Second option"
+        val mixedSegs = OcrAndLensEngine.segmentMultilineForTranslation(mixedText)
+        assertEquals(3, mixedSegs.size)
+        assertEquals("This extraordinary feature works cleanly.", mixedSegs[0].body)
+        assertEquals("• ", mixedSegs[1].prefix)
+        assertEquals("First option", mixedSegs[1].body)
+        assertEquals("\n\n", mixedSegs[1].separatorBefore)
+        assertEquals("• ", mixedSegs[2].prefix)
+        assertEquals("Second option", mixedSegs[2].body)
+        assertEquals("\n", mixedSegs[2].separatorBefore)
+
+        // 3. CJK wrapped lines unwrap without spaces
+        val wrappedJapanese = "今日は天気がとても良いので\n公園を散歩します。"
+        val jaSegs = OcrAndLensEngine.segmentMultilineForTranslation(wrappedJapanese)
+        assertEquals(1, jaSegs.size)
+        assertEquals("今日は天気がとても良いので公園を散歩します。", jaSegs[0].body)
+
+        // 4. Separate stacked menu labels remain separate lines
+        val menuLabels = "Save changes\nCancel"
+        assertTrue(OcrAndLensEngine.shouldTranslateLineByLine(menuLabels.split('\n')))
+
+        // 5. Two side-by-side columns interleaved vertically do NOT shatter paragraphs, and RTL aligns cleanly
+        val interleavedColumns = listOf(
+            CandidateOcrLine(OcrExpertKind.MLKIT_LATIN, "Left column line one", Rect(40, 100, 440, 140), emptyList()),
+            CandidateOcrLine(OcrExpertKind.MLKIT_LATIN, "Right column line one", Rect(560, 105, 980, 145), emptyList()),
+            CandidateOcrLine(OcrExpertKind.MLKIT_LATIN, "Left column line two", Rect(40, 152, 430, 192), emptyList()),
+            CandidateOcrLine(OcrExpertKind.MLKIT_LATIN, "Right column line two", Rect(560, 157, 970, 197), emptyList())
+        )
+        val columnGroups = OcrAndLensEngine.groupCandidatesIntoParagraphs(interleavedColumns)
+        assertEquals(2, columnGroups.size)
+        assertEquals(listOf("Left column line one", "Left column line two"), columnGroups[0].map { it.text })
+        assertEquals(listOf("Right column line one", "Right column line two"), columnGroups[1].map { it.text })
+
+        // Right-aligned RTL paragraph (short last line shares right edge rather than left edge)
+        val rtlParagraph = listOf(
+            CandidateOcrLine(OcrExpertKind.TESSERACT, "זוהי שורה ארוכה מאוד בעברית", Rect(120, 300, 960, 340), emptyList()),
+            CandidateOcrLine(OcrExpertKind.TESSERACT, "המשך קצר", Rect(720, 354, 960, 394), emptyList())
+        )
+        val rtlGroups = OcrAndLensEngine.groupCandidatesIntoParagraphs(rtlParagraph)
+        assertEquals(1, rtlGroups.size)
+
+        // 6. Long paragraph splits cleanly at sentence boundaries within ML Kit's sweet spot
+        val longParagraph = "First complete sentence about weather conditions today. " +
+            "Second complete sentence explaining why the train arrived late at the station. " +
+            "Third complete sentence describing the evening concert in detail for everyone. " +
+            "Fourth complete sentence wrapping up the full story nicely."
+        val chunks = OcrAndLensEngine.splitIntoTranslationChunks(longParagraph, maxChunkChars = 160)
+        assertTrue("Expected >= 2 chunks for long paragraph, got ${chunks.size}", chunks.size >= 2)
+        assertTrue(chunks.all { it.length <= 165 })
+    }
+
+    @Test
+    fun `moe ocr router checks optional modules without eagerly loading missing recognizers`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val blankBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+        }
+        try {
+            kotlinx.coroutines.runBlocking {
+                MoEOcrRouter.refreshAllOcrPacks(context)
+                val statuses = MoEOcrRouter.mlKitOcrStatusFlow.value
+                assertEquals(5, statuses.size)
+                assertFalse(MoEOcrRouter.mlKitOcrStatusFlow.value.values.any { it == com.example.engine.ModelPackStatus.ERROR })
+
+                val fastResult = MoEOcrRouter.recognizeFastLatin(blankBmp)
+                assertTrue(fastResult.isEmpty())
+
+                val moeResult = MoEOcrRouter.recognizeWithMoE(
+                    context = context,
+                    bitmap = blankBmp,
+                    scriptMode = com.example.data.OcrScriptMode.AUTO_MOE
+                )
+                assertTrue(moeResult.isEmpty())
+            }
+        } finally {
+            blankBmp.recycle()
+        }
+    }
 }

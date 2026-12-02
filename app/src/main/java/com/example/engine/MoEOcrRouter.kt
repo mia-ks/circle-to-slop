@@ -7,6 +7,7 @@ import android.util.Log
 import com.example.data.OcrScriptMode
 import com.example.data.SupportedMlKitDynamicScripts
 import com.example.data.SupportedTesseractOcrPacks
+import com.google.android.gms.common.api.OptionalModuleApi
 import com.google.android.gms.common.moduleinstall.InstallStatusListener
 import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
@@ -17,6 +18,7 @@ import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.Ins
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_FAILED
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_INSTALLING
 import com.google.android.gms.tasks.Task
+import com.google.mlkit.common.sdkinternal.OptionalModuleUtils
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -44,6 +46,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -144,6 +147,18 @@ object MoEOcrRouter {
     private val activeTessDownloads = ConcurrentHashMap<String, Deferred<Boolean>>()
     private val activeMlKitDownloads = ConcurrentHashMap<String, Deferred<Boolean>>()
 
+    private fun optionalModuleApiForKey(key: String): OptionalModuleApi? {
+        val feature = when (key) {
+            "latin" -> OptionalModuleUtils.FEATURE_OCR
+            "japanese" -> OptionalModuleUtils.FEATURE_OCR_JAPANESE
+            "chinese" -> OptionalModuleUtils.FEATURE_OCR_CHINESE
+            "korean" -> OptionalModuleUtils.FEATURE_OCR_KOREAN
+            "devanagari" -> OptionalModuleUtils.FEATURE_OCR_DEVANAGARI
+            else -> return null
+        }
+        return OptionalModuleApi { arrayOf(feature) }
+    }
+
     private fun recognizerForKey(key: String): TextRecognizer? = when (key) {
         "latin" -> latinRecognizer
         "japanese" -> japaneseRecognizer
@@ -162,6 +177,9 @@ object MoEOcrRouter {
     }
 
     @Volatile
+    private var cachedAppContext: Context? = null
+
+    @Volatile
     private var isLatinWarmedUp = false
 
     @Volatile
@@ -174,26 +192,73 @@ object MoEOcrRouter {
     private var hasRefreshedMlKitModules = false
 
     @Volatile
+    private var latinWarmupJob: Job? = null
+
+    @Volatile
     private var moeWarmupJob: Job? = null
+
+    private val activeFastLatinOps = java.util.concurrent.atomic.AtomicInteger(0)
+
+    internal suspend fun isModuleAvailableWithoutLoading(context: Context, scriptKey: String): Boolean {
+        val appCtx = context.applicationContext
+        cachedAppContext = appCtx
+        if (_mlKitOcrStatusFlow.value[scriptKey] == ModelPackStatus.DOWNLOADED) return true
+        val moduleApi = optionalModuleApiForKey(scriptKey) ?: return false
+        return try {
+            val client = ModuleInstall.getClient(appCtx)
+            val available = withTimeoutOrNull(1_500L) {
+                client.areModulesAvailable(moduleApi).awaitGmsTask().areModulesAvailable()
+            } == true
+            if (available) {
+                _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.DOWNLOADED) }
+                _mlKitOcrErrorFlow.update { it - scriptKey }
+                _mlKitOcrProgressFlow.update { it + (scriptKey to 1f) }
+            }
+            available
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private suspend fun ensureModuleReadyQuietly(
+        context: Context,
+        scriptKey: String,
+        triggerInstallIfMissing: Boolean
+    ): Boolean {
+        if (isModuleAvailableWithoutLoading(context, scriptKey)) return true
+        if (!triggerInstallIfMissing) return false
+        return withTimeoutOrNull(4_000L) {
+            ensureMlKitScriptInstalled(context, scriptKey, reportErrorOnFailure = false)
+        } == true
+    }
 
     /**
      * Lightweight startup/service-connect warmup: refreshes pack metadata and keeps only
-     * the bundled Latin recognizer ready without allocating heavy MoE weights in RAM.
+     * the bundled/installed Latin recognizer ready without triggering MobileVisionBase errors
+     * when optional Play Services modules are still downloading.
      */
-    fun prewarmLatinOnly(context: Context) {
+    fun prewarmLatinOnly(context: Context): Job? {
         val appCtx = context.applicationContext
+        cachedAppContext = appCtx
         refreshAllOcrPacksAsync(appCtx)
-        if (isLatinWarmedUp) return
-        routerScope.launch {
+        if (isLatinWarmedUp) return null
+        val existing = latinWarmupJob
+        if (existing != null && existing.isActive) return existing
+        val job = routerScope.launch {
             try {
+                // Verify optional module is actually installed via ModuleInstall BEFORE creating latinRecognizer
+                val latinReady = ensureModuleReadyQuietly(appCtx, "latin", triggerInstallIfMissing = true)
+                if (!latinReady) return@launch
                 val warmupBmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
                     eraseColor(android.graphics.Color.WHITE)
                 }
                 try {
                     val img = InputImage.fromBitmap(warmupBmp, 0)
-                    try {
-                        latinRecognizer.process(img).awaitGmsTask()
-                    } catch (_: Throwable) {
+                    withTimeoutOrNull(3_000L) {
+                        try {
+                            latinRecognizer.process(img).awaitGmsTask()
+                        } catch (_: Throwable) {
+                        }
                     }
                 } finally {
                     warmupBmp.recycle()
@@ -203,23 +268,38 @@ object MoEOcrRouter {
                 Log.w(TAG, "Latin OCR prewarm skipped: ${e.message}")
             }
         }
+        latinWarmupJob = job
+        return job
+    }
+
+    suspend fun awaitLatinWarmup(context: Context) {
+        if (isLatinWarmedUp) return
+        prewarmLatinOnly(context)?.join()
     }
 
     /**
-     * Triggered only on Circle invoke gesture: warms downloaded Play Services script models
-     * in parallel and initializes native Tesseract LSTM weights in the background after yielding
-     * to Latin Fast, without running OCR on the captured screen until MoE or Translate is requested.
+     * Triggered on gesture-area touch: ALWAYS warms Latin first, yields if an active fast Latin
+     * screen scan is running, and then warms downloaded Play Services non-Latin models + Tesseract LSTM.
      */
     fun prewarmMoEOnInvoke(context: Context, delayMs: Long = 0L): Job? {
         val appCtx = context.applicationContext
+        val latinJob = prewarmLatinOnly(appCtx)
         val currentJob = moeWarmupJob
         if (isMoEWarmedUp) return null
         if (isMoEPrewarming && currentJob != null && currentJob.isActive) return currentJob
         isMoEPrewarming = true
         val job = routerScope.launch {
             try {
+                // Strictly warm Latin first before loading heavy multi-script MoE models
+                latinJob?.join()
                 if (delayMs > 0L) {
                     delay(delayMs)
+                }
+                // Let any in-flight fast Latin pass finish cleanly without CPU/JNI contention
+                var waitMs = 0L
+                while (activeFastLatinOps.get() > 0 && waitMs < 350L) {
+                    delay(15L)
+                    waitMs += 15L
                 }
                 val cachedStatuses = _mlKitOcrStatusFlow.value
                 val client = try {
@@ -234,36 +314,30 @@ object MoEOcrRouter {
                         }
                         try {
                             val img = InputImage.fromBitmap(warmupBmp, 0)
-                            val latinJob = if (!isLatinWarmedUp) {
-                                async {
-                                    try {
-                                        latinRecognizer.process(img).awaitGmsTask()
-                                        isLatinWarmedUp = true
-                                    } catch (_: Throwable) {
-                                    }
-                                }
-                            } else {
-                                null
-                            }
-
                             val extraJobs = listOf("japanese", "chinese", "korean", "devanagari").map { key ->
                                 async {
-                                    val rec = recognizerForKey(key) ?: return@async
-                                    val ready = cachedStatuses[key] == ModelPackStatus.DOWNLOADED || try {
-                                        client?.areModulesAvailable(rec)?.awaitGmsTask()?.areModulesAvailable() == true
-                                    } catch (_: Throwable) {
-                                        false
-                                    }
+                                    val moduleApi = optionalModuleApiForKey(key) ?: return@async
+                                    val ready = cachedStatuses[key] == ModelPackStatus.DOWNLOADED || (
+                                        withTimeoutOrNull(1_500L) {
+                                            try {
+                                                client?.areModulesAvailable(moduleApi)?.awaitGmsTask()?.areModulesAvailable() == true
+                                            } catch (_: Throwable) {
+                                                false
+                                            }
+                                        } ?: false
+                                    )
                                     if (ready) {
-                                        try {
-                                            rec.process(img).awaitGmsTask()
-                                            _mlKitOcrStatusFlow.update { it + (key to ModelPackStatus.DOWNLOADED) }
-                                        } catch (_: Throwable) {
+                                        val rec = recognizerForKey(key) ?: return@async
+                                        withTimeoutOrNull(3_000L) {
+                                            try {
+                                                rec.process(img).awaitGmsTask()
+                                                _mlKitOcrStatusFlow.update { it + (key to ModelPackStatus.DOWNLOADED) }
+                                            } catch (_: Throwable) {
+                                            }
                                         }
                                     }
                                 }
                             }
-                            latinJob?.await()
                             extraJobs.awaitAll()
                         } finally {
                             warmupBmp.recycle()
@@ -292,6 +366,7 @@ object MoEOcrRouter {
     }
 
     suspend fun awaitMoEWarmup(context: Context, delayMs: Long = 0L) {
+        awaitLatinWarmup(context)
         if (isMoEWarmedUp) return
         val job = prewarmMoEOnInvoke(context, delayMs = delayMs)
         job?.join()
@@ -352,16 +427,19 @@ object MoEOcrRouter {
             }
         }
 
-        // 2. Check Play Services ML Kit OCR module availability
+        // 2. Check Play Services ML Kit OCR module availability via OptionalModuleApi (without instantiating TextRecognizer/MobileVisionBase)
+        cachedAppContext = appCtx
         try {
             val client = ModuleInstall.getClient(appCtx)
             for (script in SupportedMlKitDynamicScripts) {
-                val rec = recognizerForKey(script.code) ?: continue
-                val available = try {
-                    client.areModulesAvailable(rec).awaitGmsTask().areModulesAvailable()
-                } catch (_: Exception) {
-                    false
-                }
+                val moduleApi = optionalModuleApiForKey(script.code) ?: continue
+                val available = withTimeoutOrNull(1_500L) {
+                    try {
+                        client.areModulesAvailable(moduleApi).awaitGmsTask().areModulesAvailable()
+                    } catch (_: Exception) {
+                        false
+                    }
+                } == true
                 _mlKitOcrStatusFlow.update { current ->
                     val existing = current[script.code]
                     val next = when {
@@ -397,23 +475,41 @@ object MoEOcrRouter {
         }
     }
 
-    suspend fun ensureMlKitScriptInstalled(context: Context, scriptKey: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun ensureMlKitScriptInstalled(
+        context: Context,
+        scriptKey: String,
+        reportErrorOnFailure: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        val recognizer = recognizerForKey(scriptKey) ?: return@withContext false
+        cachedAppContext = appCtx
+        val moduleApi = optionalModuleApiForKey(scriptKey) ?: return@withContext false
+        fun markInstallFailure(message: String) {
+            if (reportErrorOnFailure) {
+                _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.ERROR) }
+                _mlKitOcrErrorFlow.update { it + (scriptKey to message) }
+            } else {
+                _mlKitOcrStatusFlow.update { cur ->
+                    if (cur[scriptKey] == ModelPackStatus.DOWNLOADED) cur
+                    else cur + (scriptKey to ModelPackStatus.NOT_DOWNLOADED)
+                }
+                _mlKitOcrErrorFlow.update { it - scriptKey }
+            }
+            _mlKitOcrProgressFlow.update { it - scriptKey }
+        }
         val client = try {
             ModuleInstall.getClient(appCtx)
         } catch (e: Exception) {
-            _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.ERROR) }
-            _mlKitOcrErrorFlow.update { it + (scriptKey to (e.localizedMessage ?: "Play Services unavailable")) }
-            _mlKitOcrProgressFlow.update { it - scriptKey }
+            markInstallFailure(e.localizedMessage ?: "Play Services unavailable")
             return@withContext false
         }
 
-        val alreadyAvailable = try {
-            client.areModulesAvailable(recognizer).awaitGmsTask().areModulesAvailable()
-        } catch (_: Exception) {
-            false
-        }
+        val alreadyAvailable = withTimeoutOrNull(1_800L) {
+            try {
+                client.areModulesAvailable(moduleApi).awaitGmsTask().areModulesAvailable()
+            } catch (_: Exception) {
+                false
+            }
+        } == true
         if (alreadyAvailable) {
             _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.DOWNLOADED) }
             _mlKitOcrErrorFlow.update { it - scriptKey }
@@ -477,11 +573,7 @@ object MoEOcrRouter {
                                 }
                                 STATE_FAILED, STATE_CANCELED -> {
                                     client.unregisterListener(this)
-                                    _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.ERROR) }
-                                    _mlKitOcrErrorFlow.update {
-                                        it + (scriptKey to "Play Services download failed (code ${update.errorCode})")
-                                    }
-                                    _mlKitOcrProgressFlow.update { it - scriptKey }
+                                    markInstallFailure("Play Services download failed (code ${update.errorCode})")
                                     if (cont.isActive) cont.resume(false)
                                 }
                                 else -> Unit
@@ -490,7 +582,7 @@ object MoEOcrRouter {
                     }
 
                     val request = ModuleInstallRequest.newBuilder()
-                        .addApi(recognizer)
+                        .addApi(moduleApi)
                         .setListener(listener)
                         .build()
 
@@ -506,11 +598,7 @@ object MoEOcrRouter {
                         }
                         .addOnFailureListener { exc ->
                             client.unregisterListener(listener)
-                            _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.ERROR) }
-                            _mlKitOcrErrorFlow.update {
-                                it + (scriptKey to (exc.localizedMessage ?: "Play Services module install failed"))
-                            }
-                            _mlKitOcrProgressFlow.update { it - scriptKey }
+                            markInstallFailure(exc.localizedMessage ?: "Play Services module install failed")
                             if (cont.isActive) cont.resume(false)
                         }
 
@@ -523,9 +611,7 @@ object MoEOcrRouter {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "ML Kit module install failed for $scriptKey", e)
-                _mlKitOcrStatusFlow.update { it + (scriptKey to ModelPackStatus.ERROR) }
-                _mlKitOcrErrorFlow.update { it + (scriptKey to (e.localizedMessage ?: "Install error")) }
-                _mlKitOcrProgressFlow.update { it - scriptKey }
+                markInstallFailure(e.localizedMessage ?: "Install error")
                 false
             } finally {
                 ticker.cancel()
@@ -660,10 +746,11 @@ object MoEOcrRouter {
     }
 
     private suspend fun resolveMlKitKeys(appCtx: Context, scriptMode: OcrScriptMode): List<String> {
-        if (scriptMode == OcrScriptMode.AUTO_MOE && !hasRefreshedMlKitModules) {
+        cachedAppContext = appCtx
+        if (!hasRefreshedMlKitModules) {
             refreshAllOcrPacks(appCtx)
         }
-        val mlKitKeys = when (scriptMode) {
+        val candidateKeys = when (scriptMode) {
             OcrScriptMode.LATIN -> listOf("latin")
             OcrScriptMode.JAPANESE_AND_LATIN -> listOf("latin", "japanese")
             OcrScriptMode.CHINESE_AND_LATIN -> listOf("latin", "chinese")
@@ -678,12 +765,17 @@ object MoEOcrRouter {
         }.distinct()
 
         if (scriptMode != OcrScriptMode.AUTO_MOE && scriptMode != OcrScriptMode.LATIN) {
-            val primaryKey = mlKitKeys.lastOrNull()
+            val primaryKey = candidateKeys.lastOrNull()
             if (primaryKey != null && _mlKitOcrStatusFlow.value[primaryKey] != ModelPackStatus.DOWNLOADED) {
                 routerScope.launch { ensureMlKitScriptInstalled(appCtx, primaryKey) }
             }
         }
-        return mlKitKeys
+
+        // Only run recognizers whose optional Play Services module is actually installed to avoid
+        // MobileVisionBase throwing "Waiting for the text optional module to be downloaded".
+        return candidateKeys.filter { key ->
+            ensureModuleReadyQuietly(appCtx, key, triggerInstallIfMissing = (key == "latin"))
+        }
     }
 
     /**
@@ -694,16 +786,21 @@ object MoEOcrRouter {
     suspend fun recognizeFastLatin(
         bitmap: Bitmap
     ): List<CandidateOcrLine> = withContext(Dispatchers.Default) {
-        val (mlBitmap, mlScaleBack) = scaleDownForOcr(bitmap, maxLongSide = 1280)
-        val inputImage = InputImage.fromBitmap(mlBitmap, 0)
-        val raw = try {
-            runMlKitExpert("latin", inputImage, mlScaleBack)
-        } finally {
-            if (mlBitmap !== bitmap) {
-                mlBitmap.recycle()
+        activeFastLatinOps.incrementAndGet()
+        try {
+            val (mlBitmap, mlScaleBack) = scaleDownForOcr(bitmap, maxLongSide = 1280)
+            val inputImage = InputImage.fromBitmap(mlBitmap, 0)
+            val raw = try {
+                runMlKitExpert("latin", inputImage, mlScaleBack)
+            } finally {
+                if (mlBitmap !== bitmap) {
+                    mlBitmap.recycle()
+                }
             }
+            fuseMoECandidates(raw)
+        } finally {
+            activeFastLatinOps.decrementAndGet()
         }
-        fuseMoECandidates(raw)
     }
 
     /**
@@ -956,6 +1053,15 @@ object MoEOcrRouter {
         inputImage: InputImage,
         scaleBack: Float = 1f
     ): List<CandidateOcrLine> {
+        if (_mlKitOcrStatusFlow.value[key] != ModelPackStatus.DOWNLOADED) {
+            val ctx = cachedAppContext
+            val ready = if (ctx != null) {
+                ensureModuleReadyQuietly(ctx, key, triggerInstallIfMissing = (key == "latin"))
+            } else {
+                false
+            }
+            if (!ready) return emptyList()
+        }
         val recognizer = recognizerForKey(key) ?: return emptyList()
         val expertKind = expertForMlKitKey(key)
         return try {

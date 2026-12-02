@@ -200,6 +200,15 @@ object OcrAndLensEngine {
         }
     }
 
+    suspend fun awaitLatinWarmup(context: Context) {
+        try {
+            com.google.mlkit.common.sdkinternal.MlKitContext.initializeIfNeeded(context.applicationContext)
+            MoEOcrRouter.awaitLatinWarmup(context.applicationContext)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Latin await warmup skipped: ${e.message}")
+        }
+    }
+
     suspend fun awaitMoEWarmup(context: Context, delayMs: Long = 0L) {
         try {
             com.google.mlkit.common.sdkinternal.MlKitContext.initializeIfNeeded(context.applicationContext)
@@ -733,13 +742,12 @@ object OcrAndLensEngine {
         }
 
         val runFullMoE = useMoE || (scriptMode != OcrScriptMode.LATIN && scriptMode != OcrScriptMode.AUTO_MOE)
-        val directTextLines = try {
-            val candidates = if (runFullMoE) {
+        val directCandidates = try {
+            if (runFullMoE) {
                 MoEOcrRouter.recognizeWithMoE(context, workingBitmap, scriptMode)
             } else {
                 MoEOcrRouter.recognizeFastLatin(workingBitmap)
             }
-            candidates.map { it.text }
         } catch (e: Exception) {
             Log.e(TAG, "Cropped OCR failed", e)
             emptyList()
@@ -756,14 +764,39 @@ object OcrAndLensEngine {
                 val cy = line.boundingBox.centerY()
                 cropRectInScreen.contains(cx, cy) || overlapRatio(line.boundingBox, cropRectInScreen) >= 0.45f
             }
-            .map { it.text }
 
-        val chosenLines = when {
-            directTextLines.isNotEmpty() -> directTextLines
-            else -> intersectedLines
+        val combinedText: String
+        val totalLineCount: Int
+        if (directCandidates.isNotEmpty()) {
+            val groupedParagraphs = groupCandidatesIntoParagraphs(directCandidates)
+            totalLineCount = directCandidates.size
+            combinedText = groupedParagraphs.joinToString("\n\n") { group ->
+                val bounds = Rect(group.first().boundingBox)
+                for (i in 1 until group.size) bounds.union(group[i].boundingBox)
+                joinLinesUsingGeometry(group, bounds)
+            }.trim()
+        } else {
+            totalLineCount = intersectedLines.size
+            combinedText = if (intersectedLines.isEmpty()) {
+                ""
+            } else {
+                val asCandidates = intersectedLines.map { line ->
+                    CandidateOcrLine(
+                        expert = OcrExpertKind.MLKIT_LATIN,
+                        text = line.text,
+                        boundingBox = line.boundingBox,
+                        words = emptyList()
+                    )
+                }
+                val groupedParagraphs = groupCandidatesIntoParagraphs(asCandidates)
+                groupedParagraphs.joinToString("\n\n") { group ->
+                    val bounds = Rect(group.first().boundingBox)
+                    for (i in 1 until group.size) bounds.union(group[i].boundingBox)
+                    joinLinesUsingGeometry(group, bounds)
+                }.trim()
+            }
         }
 
-        val combinedText = chosenLines.joinToString("\n").trim()
         val detectedCode = if (combinedText.isNotBlank()) {
             detectLanguageCode(combinedText)
         } else {
@@ -773,7 +806,7 @@ object OcrAndLensEngine {
 
         OcrRegionResult(
             extractedText = combinedText,
-            lineCount = chosenLines.size,
+            lineCount = totalLineCount,
             detectedLanguageCode = detectedCode,
             detectedLanguageName = detectedName
         )
@@ -1344,43 +1377,9 @@ object OcrAndLensEngine {
     ): ScreenOcrAnalysis {
         if (candidates.isEmpty()) return ScreenOcrAnalysis()
 
-        // Split fused reading-order lines into cohesive visual groups so paragraphs translate
-        // as full sentences while separate buttons/cards stay isolated.
-        val visualGroups = mutableListOf<List<CandidateOcrLine>>()
-        var currentGroup = mutableListOf<CandidateOcrLine>()
-        for (line in candidates) {
-            val rect = line.boundingBox
-            if (currentGroup.isEmpty()) {
-                currentGroup.add(line)
-            } else {
-                val prevLine = currentGroup.last()
-                val prevRect = prevLine.boundingBox
-                val avgH = currentGroup.map { it.boundingBox.height() }.average().toFloat().coerceAtLeast(8f)
-                val curH = rect.height().toFloat().coerceAtLeast(8f)
-                val vGap = (rect.top - prevRect.bottom).toFloat()
-                val hOverlap = minOf(rect.right, prevRect.right) - maxOf(rect.left, prevRect.left)
-                val minWidth = minOf(rect.width(), prevRect.width()).coerceAtLeast(1)
-                val horizontallyAligned = hOverlap > -avgH * 1.5f && hOverlap.toFloat() / minWidth >= -0.25f
-                val sameExpert = prevLine.expert == line.expert
-                val samePose = abs(prevLine.tiltZDeg - line.tiltZDeg) <= 10f &&
-                    abs(prevLine.tiltXDeg - line.tiltXDeg) <= 12f
-                val sizeRatio = curH / avgH
-                val sameParagraph = vGap in (-avgH * 0.35f)..(avgH * 0.95f) &&
-                    sizeRatio in 0.62f..1.6f &&
-                    horizontallyAligned &&
-                    sameExpert &&
-                    samePose
-                if (sameParagraph) {
-                    currentGroup.add(line)
-                } else {
-                    visualGroups.add(currentGroup)
-                    currentGroup = mutableListOf(line)
-                }
-            }
-        }
-        if (currentGroup.isNotEmpty()) {
-            visualGroups.add(currentGroup)
-        }
+        // Group lines into cohesive visual paragraphs across columns so multi-column cards
+        // never shred paragraphs into isolated single-line translations.
+        val visualGroups = groupCandidatesIntoParagraphs(candidates)
 
         val linesOut = mutableListOf<RecognizedTextLine>()
         val wordsOut = mutableListOf<RecognizedTextWord>()
@@ -1448,7 +1447,7 @@ object OcrAndLensEngine {
                 blockBounds.height().toFloat()
             }
 
-            val blockText = joinLinesIntelligently(joinedPieces)
+            val blockText = joinLinesUsingGeometry(groupLines, blockBounds)
             val cleanedForLang = cleanTextForLanguageId(blockText)
             val langTag = if (enrichLanguagesAndColors && cleanedForLang.length >= 3) {
                 fastScriptLangHint(cleanedForLang) ?: detectLanguageCode(cleanedForLang)
@@ -1507,13 +1506,123 @@ object OcrAndLensEngine {
         )
     }
 
+    internal data class MultilineTranslationSegment(
+        val prefix: String,
+        val body: String,
+        val separatorBefore: String
+    )
+
+    internal fun groupCandidatesIntoParagraphs(candidates: List<CandidateOcrLine>): List<List<CandidateOcrLine>> {
+        if (candidates.isEmpty()) return emptyList()
+        val ordered = candidates.sortedWith(
+            compareBy<CandidateOcrLine> { it.boundingBox.top / 16 }
+                .thenBy { it.boundingBox.left }
+        )
+
+        data class OpenGroup(
+            val lines: MutableList<CandidateOcrLine>,
+            val bounds: Rect
+        )
+
+        val groups = mutableListOf<OpenGroup>()
+        for (line in ordered) {
+            val rect = line.boundingBox
+            val curH = rect.height().toFloat().coerceAtLeast(8f)
+            var bestGroupIdx = -1
+            var bestScore = Float.MAX_VALUE
+
+            for (idx in groups.indices.reversed()) {
+                val g = groups[idx]
+                val prevLine = g.lines.last()
+                val prevRect = prevLine.boundingBox
+                val avgH = g.lines.map { it.boundingBox.height() }.average().toFloat().coerceAtLeast(8f)
+                val vGap = (rect.top - prevRect.bottom).toFloat()
+
+                // Must step downward below prevLine (same horizontal row pairs stay separate)
+                if (rect.centerY() <= prevRect.centerY() + avgH * 0.35f) continue
+                if (vGap < -avgH * 0.30f || vGap > avgH * 1.18f) continue
+
+                val sizeRatio = curH / avgH
+                if (sizeRatio !in 0.65f..1.55f) continue
+                if (prevLine.expert != line.expert) continue
+                if (abs(prevLine.tiltZDeg - line.tiltZDeg) > 10f ||
+                    abs(prevLine.tiltXDeg - line.tiltXDeg) > 12f
+                ) continue
+
+                val hOverlap = minOf(rect.right, g.bounds.right) - maxOf(rect.left, g.bounds.left)
+                val minWidth = minOf(rect.width(), g.bounds.width()).coerceAtLeast(1)
+                val overlapRatio = hOverlap.toFloat() / minWidth
+                val leftAligned = abs(rect.left - g.bounds.left) <= avgH * 2.4f
+                val rightAligned = abs(rect.right - g.bounds.right) <= avgH * 2.4f
+                val centerAligned = abs(rect.centerX() - g.bounds.centerX()) <= avgH * 2.4f
+
+                val columnAligned = overlapRatio >= 0.60f ||
+                    (overlapRatio >= 0.25f && (leftAligned || rightAligned || centerAligned))
+                if (!columnAligned) continue
+
+                val alignPenalty = minOf(
+                    abs(rect.left - g.bounds.left),
+                    abs(rect.centerX() - g.bounds.centerX()),
+                    abs(rect.right - g.bounds.right)
+                ) * 0.25f
+                val score = abs(vGap) + alignPenalty
+                if (score < bestScore) {
+                    bestScore = score
+                    bestGroupIdx = idx
+                }
+            }
+
+            if (bestGroupIdx >= 0) {
+                val target = groups[bestGroupIdx]
+                target.lines.add(line)
+                target.bounds.union(rect)
+            } else {
+                groups.add(OpenGroup(mutableListOf(line), Rect(rect)))
+            }
+        }
+
+        return groups
+            .sortedWith(
+                compareBy<OpenGroup> { it.bounds.top / 32 }
+                    .thenBy { it.bounds.left }
+            )
+            .map { it.lines }
+    }
+
+    internal fun joinLinesUsingGeometry(groupLines: List<CandidateOcrLine>, blockBounds: Rect): String {
+        if (groupLines.isEmpty()) return ""
+        val trimmedPieces = groupLines.map { it.text.trim() }.filter { it.isNotEmpty() }
+        if (trimmedPieces.isEmpty()) return ""
+        if (trimmedPieces.size == 1) return trimmedPieces[0]
+
+        val widths = groupLines
+            .filter { it.text.trim().isNotEmpty() }
+            .map { it.boundingBox.width().coerceAtLeast(1) }
+        val blockW = blockBounds.width().coerceAtLeast(widths.maxOrNull() ?: 1)
+        val segments = segmentMultilineForTranslation(
+            rawText = trimmedPieces.joinToString("\n"),
+            sourceLines = trimmedPieces,
+            lineWidthsPx = widths,
+            blockWidthPx = blockW
+        )
+        return buildString {
+            for (seg in segments) {
+                if (isNotEmpty()) append(seg.separatorBefore)
+                append(seg.prefix)
+                append(seg.body)
+            }
+        }
+    }
+
     fun cleanTextForLanguageId(raw: String): String {
         if (raw.isBlank()) return ""
         return raw.lineSequence()
             .map { line ->
                 line.trim()
                     .replace(Regex("^[>›•\\-*]+\\s*"), "")
+                    .replace(Regex("https?://\\S+|www\\.\\S+", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("@[\\w.]+"), "")
+                    .replace(Regex("\\b\\d{1,2}:\\d{2}(?:\\s?[AaPp][Mm])?\\b"), "")
                     .trim()
             }
             .filter { it.any { ch -> ch.isLetter() } }
@@ -1534,16 +1643,248 @@ object OcrAndLensEngine {
         return "" to trimmed
     }
 
-    fun shouldTranslateLineByLine(lines: List<String>): Boolean {
-        if (lines.size <= 1) return false
-        val quoteOrBulletCount = lines.count { line ->
-            val t = line.trimStart()
-            t.startsWith(">") || t.startsWith("›") || t.startsWith("•") ||
-                t.startsWith("- ") || t.startsWith("* ")
+    private fun isQuoteMarkerLine(trimmed: String): Boolean =
+        trimmed.startsWith(">") || trimmed.startsWith("›")
+
+    private fun isListItemLine(trimmed: String): Boolean =
+        isQuoteMarkerLine(trimmed) ||
+            trimmed.startsWith("•") ||
+            trimmed.startsWith("- ") ||
+            trimmed.startsWith("* ") ||
+            Regex("^\\d+[.)]\\s+.*").matches(trimmed)
+
+    private fun isHyphenatedWrap(prev: String, cur: String): Boolean {
+        if (prev.length < 3 || cur.length < 2) return false
+        if (prev.last() != '-') return false
+        val beforeHyphen = prev[prev.length - 2]
+        val firstNext = cur[0]
+        return beforeHyphen.isLetter() && beforeHyphen.code <= 0x024F &&
+            firstNext.isLetter() && firstNext.isLowerCase()
+    }
+
+    private fun isSentenceTerminalChar(ch: Char): Boolean =
+        ch == '.' || ch == '!' || ch == '?' || ch == '。' || ch == '！' || ch == '？' || ch == '…'
+
+    private fun isContinuationTrailingChar(ch: Char): Boolean =
+        ch == ',' || ch == '、' || ch == '，' || ch == ';' || ch == '；' ||
+            ch == '—' || ch == '–' || ch == '(' || ch == '[' || ch == '«' || ch == '/'
+
+    private fun hasCjkOrThai(text: String): Boolean = text.any { ch ->
+        val c = ch.code
+        isCjkChar(ch) || c in 0x0E00..0x0E7F
+    }
+
+    private fun shouldUnwrapLinePair(
+        prevBody: String,
+        curRawTrimmed: String,
+        colWidthChars: Int,
+        prevWidthPx: Int?,
+        blockWidthPx: Int?
+    ): Boolean {
+        if (prevBody.isBlank() || curRawTrimmed.isBlank()) return false
+        if (isListItemLine(curRawTrimmed)) return false
+        if (isQuoteMarkerLine(prevBody)) return false
+
+        val (_, curBody) = splitPrefixForTranslation(curRawTrimmed)
+        if (curBody.isBlank()) return false
+        if (isHyphenatedWrap(prevBody, curBody)) return true
+
+        val firstCur = curBody.first()
+        val lastPrev = prevBody.last()
+
+        // Continuing mid-word/clause onto lowercase or punctuation
+        if (firstCur.isLetter() && firstCur.isLowerCase() && !prevBody.endsWith(":")) return true
+        if (lastPrev in charArrayOf(',', '、', '，', ';', '；', '—', '–', '(', '[', '«', '/')) return true
+        if (prevBody.endsWith(" -")) return true
+
+        // Explicit heading/prompt ending with colon stays separate unless continuation lowercase handled above
+        if (lastPrev == ':') return false
+
+        // Two short menu/button labels (e.g. "Save changes\nCancel", "Open Daily\n9:00 AM") stay separate
+        val prevWords = prevBody.split(Regex("\\s+")).size
+        val curWords = curBody.split(Regex("\\s+")).size
+        if (colWidthChars <= 20 && prevWords <= 2 && curWords <= 2 && !isSentenceTerminalChar(lastPrev) && !hasCjkOrThai(prevBody)) {
+            return false
         }
+
+        val geomFullRatio = if (prevWidthPx != null && blockWidthPx != null && blockWidthPx > 0) {
+            prevWidthPx.toFloat() / blockWidthPx.toFloat()
+        } else {
+            null
+        }
+
+        if (hasCjkOrThai(prevBody) || hasCjkOrThai(curBody)) {
+            if (isSentenceTerminalChar(lastPrev)) {
+                return (geomFullRatio != null && geomFullRatio >= 0.74f) ||
+                    prevBody.length >= (colWidthChars * 0.78f)
+            }
+            return (geomFullRatio != null && geomFullRatio >= 0.65f) ||
+                prevBody.length >= 6 && prevBody.length >= (colWidthChars * 0.65f)
+        }
+
+        val nextFirstTokenLen = curBody.takeWhile { !it.isWhitespace() }.length
+        val wouldHaveOverflowedCol = (prevBody.length + 1 + nextFirstTokenLen) >= (colWidthChars - 2)
+        val lineLooksFilled = (geomFullRatio != null && geomFullRatio >= 0.68f) ||
+            (prevBody.length >= (colWidthChars * 0.68f) && wouldHaveOverflowedCol)
+
+        if (isSentenceTerminalChar(lastPrev)) {
+            // Keep sentence boundary together in paragraph only if prev line filled near the right margin
+            return lineLooksFilled
+        }
+
+        return lineLooksFilled || (prevBody.length >= 26 && wouldHaveOverflowedCol)
+    }
+
+    internal fun segmentMultilineForTranslation(
+        rawText: String,
+        sourceLines: List<String> = emptyList(),
+        lineWidthsPx: List<Int> = emptyList(),
+        blockWidthPx: Int = 0
+    ): List<MultilineTranslationSegment> {
+        val rawLines = if (sourceLines.isNotEmpty() && lineWidthsPx.size == sourceLines.size) {
+            sourceLines
+        } else {
+            rawText.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        }
+        if (rawLines.isEmpty()) return emptyList()
+
+        // Split into blank-line chunks first so paragraph gaps are always respected
+        val chunks = mutableListOf<List<Pair<String, Int?>>>()
+        var currentChunk = mutableListOf<Pair<String, Int?>>()
+        for (i in rawLines.indices) {
+            val trimmed = rawLines[i].trim()
+            val w = if (lineWidthsPx.size == rawLines.size) lineWidthsPx[i] else null
+            if (trimmed.isEmpty()) {
+                if (currentChunk.isNotEmpty()) {
+                    chunks.add(currentChunk)
+                    currentChunk = mutableListOf()
+                }
+            } else {
+                currentChunk.add(trimmed to w)
+            }
+        }
+        if (currentChunk.isNotEmpty()) chunks.add(currentChunk)
+        if (chunks.isEmpty()) return emptyList()
+
+        val result = mutableListOf<MultilineTranslationSegment>()
+        for ((chunkIdx, chunk) in chunks.withIndex()) {
+            val colWidthChars = chunk.maxOf { (line, _) -> splitPrefixForTranslation(line).second.length }.coerceAtLeast(1)
+            val effectiveBlockPx = if (blockWidthPx > 0) blockWidthPx else chunk.mapNotNull { it.second }.maxOrNull() ?: 0
+
+            var pendingPrefix = ""
+            var pendingBody = StringBuilder()
+            var prevLineWidthPx: Int? = null
+
+            fun flushSegment(separator: String) {
+                val b = pendingBody.toString().trim()
+                if (b.isNotEmpty() || pendingPrefix.isNotEmpty()) {
+                    result.add(
+                        MultilineTranslationSegment(
+                            prefix = pendingPrefix,
+                            body = b,
+                            separatorBefore = if (result.isEmpty()) "" else separator
+                        )
+                    )
+                }
+                pendingPrefix = ""
+                pendingBody = StringBuilder()
+            }
+
+            var nextSeparator = if (chunkIdx == 0) "" else "\n\n"
+            for ((line, wPx) in chunk) {
+                if (pendingBody.isEmpty()) {
+                    val (pfx, body) = splitPrefixForTranslation(line)
+                    pendingPrefix = pfx
+                    pendingBody.append(body)
+                    prevLineWidthPx = wPx
+                } else {
+                    val prevStr = pendingBody.toString()
+                    val lastSegmentLine = prevStr.substringAfterLast('\n')
+                    val unwrap = shouldUnwrapLinePair(
+                        prevBody = if (pendingPrefix.isNotEmpty()) "$pendingPrefix$lastSegmentLine" else lastSegmentLine,
+                        curRawTrimmed = line,
+                        colWidthChars = colWidthChars,
+                        prevWidthPx = prevLineWidthPx,
+                        blockWidthPx = effectiveBlockPx
+                    )
+                    if (unwrap) {
+                        val (_, curBody) = splitPrefixForTranslation(line)
+                        if (isHyphenatedWrap(prevStr, curBody)) {
+                            pendingBody.deleteCharAt(pendingBody.length - 1)
+                            pendingBody.append(curBody)
+                        } else {
+                            val prevLast = prevStr.last()
+                            val curFirst = curBody.first()
+                            if (!(isCjkChar(prevLast) && isCjkChar(curFirst))) {
+                                pendingBody.append(' ')
+                            }
+                            pendingBody.append(curBody)
+                        }
+                        prevLineWidthPx = wPx
+                    } else {
+                        flushSegment(nextSeparator)
+                        nextSeparator = "\n"
+                        val (pfx, body) = splitPrefixForTranslation(line)
+                        pendingPrefix = pfx
+                        pendingBody.append(body)
+                        prevLineWidthPx = wPx
+                    }
+                }
+            }
+            flushSegment(nextSeparator)
+        }
+        return result
+    }
+
+    internal fun splitIntoTranslationChunks(text: String, maxChunkChars: Int = 220): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.length <= maxChunkChars) return listOf(trimmed)
+
+        val sentences = mutableListOf<String>()
+        val cur = StringBuilder()
+        for (i in trimmed.indices) {
+            val ch = trimmed[i]
+            cur.append(ch)
+            val isEndPunct = isSentenceTerminalChar(ch)
+            val nextIsBoundary = i == trimmed.lastIndex ||
+                trimmed[i + 1].isWhitespace() ||
+                isCjkChar(ch)
+            if (isEndPunct && nextIsBoundary && cur.length >= 18) {
+                sentences.add(cur.toString().trim())
+                cur.clear()
+            }
+        }
+        if (cur.isNotBlank()) {
+            sentences.add(cur.toString().trim())
+        }
+        if (sentences.size <= 1) return listOf(trimmed)
+
+        val batches = mutableListOf<String>()
+        val batch = StringBuilder()
+        for (s in sentences) {
+            if (batch.isEmpty()) {
+                batch.append(s)
+            } else if (batch.length + 1 + s.length <= maxChunkChars) {
+                val sep = if (isCjkChar(batch[batch.length - 1]) && isCjkChar(s[0])) "" else " "
+                batch.append(sep).append(s)
+            } else {
+                batches.add(batch.toString())
+                batch.clear()
+                batch.append(s)
+            }
+        }
+        if (batch.isNotEmpty()) batches.add(batch.toString())
+        return batches
+    }
+
+    fun shouldTranslateLineByLine(lines: List<String>): Boolean {
+        val cleaned = lines.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.size <= 1) return false
+        val quoteOrBulletCount = cleaned.count { isListItemLine(it) }
         if (quoteOrBulletCount >= 2) return true
-        // Also keep separate lines when none end cleanly with connectors and every line is a short clause
-        return lines.all { it.trim().length <= 44 } && lines.count { it.trim().isNotEmpty() } >= 2
+        val segments = segmentMultilineForTranslation(cleaned.joinToString("\n"), cleaned)
+        return segments.size == cleaned.size
     }
 
     private suspend fun translatePreservingQuoteLines(
@@ -1551,55 +1892,53 @@ object OcrAndLensEngine {
         rawText: String,
         sourceLines: List<String>
     ): String {
-        val effectiveLines = (if (sourceLines.isNotEmpty()) sourceLines else rawText.split('\n'))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val segments = segmentMultilineForTranslation(rawText = rawText, sourceLines = sourceLines)
+        if (segments.isEmpty()) return rawText.trim()
 
-        if (effectiveLines.size <= 1) {
-            val (prefix, body) = splitPrefixForTranslation(rawText)
-            if (body.isBlank()) return rawText.trim()
-            val out = translator.translate(body).awaitTask().trim()
-            return if (prefix.isNotEmpty()) "$prefix${out.ifBlank { body }}" else out
-        }
-
-        if (shouldTranslateLineByLine(effectiveLines)) {
-            val outLines = effectiveLines.map { line ->
-                val (prefix, body) = splitPrefixForTranslation(line)
-                if (body.isBlank()) {
-                    line
-                } else {
-                    val out = translator.translate(body).awaitTask().trim()
-                    if (prefix.isNotEmpty()) "$prefix${out.ifBlank { body }}" else out
-                }
+        val sb = StringBuilder()
+        for (seg in segments) {
+            if (sb.isNotEmpty()) sb.append(seg.separatorBefore)
+            if (seg.body.isBlank()) {
+                sb.append(seg.prefix.trimEnd())
+                continue
             }
-            return outLines.joinToString("\n")
+            val chunks = splitIntoTranslationChunks(seg.body)
+            val translatedChunks = ArrayList<String>(chunks.size)
+            for (chunk in chunks) {
+                val piece = translator.translate(chunk).awaitTask().trim()
+                translatedChunks.add(piece.ifBlank { chunk })
+            }
+            val combinedBody = buildString {
+                for (piece in translatedChunks) {
+                    if (isNotEmpty()) {
+                        val p = this[length - 1]
+                        val n = piece[0]
+                        if (!(isCjkChar(p) && isCjkChar(n))) append(' ')
+                    }
+                    append(piece)
+                }
+            }.ifBlank { seg.body }
+            if (seg.prefix.isNotEmpty()) {
+                sb.append(seg.prefix).append(combinedBody)
+            } else {
+                sb.append(combinedBody)
+            }
         }
-
-        val joined = joinLinesIntelligently(effectiveLines)
-        val (prefix, body) = splitPrefixForTranslation(joined)
-        if (body.isBlank()) return joined
-        val out = translator.translate(body).awaitTask().trim()
-        return if (prefix.isNotEmpty()) "$prefix${out.ifBlank { body }}" else out
+        return sb.toString().trim()
     }
 
     private fun joinLinesIntelligently(lines: List<String>): String {
         if (lines.isEmpty()) return ""
-        if (shouldTranslateLineByLine(lines)) {
-            return lines.joinToString("\n") { it.trim() }
-        }
-        val sb = StringBuilder()
-        for (i in lines.indices) {
-            val part = lines[i]
-            if (part.isBlank()) continue
-            if (sb.isNotEmpty()) {
-                val prevChar = sb[sb.length - 1]
-                val nextChar = part[0]
-                val bothCjk = isCjkChar(prevChar) && isCjkChar(nextChar)
-                if (!bothCjk) sb.append(' ')
+        val cleaned = lines.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) return ""
+        val segments = segmentMultilineForTranslation(cleaned.joinToString("\n"), cleaned)
+        return buildString {
+            for (seg in segments) {
+                if (isNotEmpty()) append(seg.separatorBefore)
+                append(seg.prefix)
+                append(seg.body)
             }
-            sb.append(part)
         }
-        return sb.toString()
     }
 
     private fun isCjkChar(ch: Char): Boolean {

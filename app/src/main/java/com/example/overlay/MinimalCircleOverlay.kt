@@ -661,15 +661,14 @@ fun MinimalCircleOverlay(
         }
     }
 
-    // Ultra-fast Latin first pass (~80-160ms), while MoE warms in parallel and auto-runs once ready
+    // Warm Latin first for instant selectable text, then finish MoE warmup and auto-run MoE once ready
     LaunchedEffect(screenshotBitmap) {
         isScanningInitialWords = true
         isRunningMoE = false
         isMoEApplied = false
         hasEnrichedInline = false
         pendingRefinedAnalysis = null
-        OcrAndLensEngine.prewarmLatin(context)
-        OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
+        OcrAndLensEngine.awaitLatinWarmup(context)
         val fastLatin = OcrAndLensEngine.analyzeFullScreenFastLatin(screenshotBitmap)
         if (!isMoEApplied && !isRunningMoE) {
             if (selection !is SelectionGeometry.LensWords && !isDraggingTextHandle) {
@@ -679,6 +678,7 @@ fun MinimalCircleOverlay(
             }
         }
         isScanningInitialWords = false
+        OcrAndLensEngine.prewarmMoEOnInvoke(context, delayMs = 0L)
         if (autoLoadMoEAfterLatin) {
             OcrAndLensEngine.awaitMoEWarmup(context, delayMs = 0L)
             if (!isMoEApplied && !isRunningMoE && !isInlineTranslateMode) {

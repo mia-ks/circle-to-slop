@@ -1,6 +1,9 @@
 package com.example.ui
 
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -1223,9 +1226,64 @@ fun DashboardScreen(
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
+                val buildBadge = remember(context) { formatInstalledBuildBadge(context) }
+                Text(
+                    text = buildBadge,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 2.dp, bottom = 6.dp)
+                        .testTag("installed_build_badge")
+                )
             }
         }
+    }
+}
+
+@Suppress("DEPRECATION")
+internal fun formatInstalledBuildBadge(context: Context): String {
+    return try {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val info = pm.getPackageInfo(context.packageName, flags)
+        val versionName = info.versionName ?: com.example.BuildConfig.VERSION_NAME
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+        val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo
+            val certs = if (signingInfo?.hasMultipleSigners() == true) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo?.signingCertificateHistory
+            }
+            certs?.firstOrNull()?.toByteArray()
+        } else {
+            info.signatures?.firstOrNull()?.toByteArray()
+        }
+        val sigShort = certBytes?.let { bytes ->
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(bytes)
+                .take(4)
+                .joinToString("") { "%02x".format(it) }
+        }
+        if (sigShort != null) {
+            "v$versionName ($versionCode) · sig $sigShort"
+        } else {
+            "v$versionName ($versionCode)"
+        }
+    } catch (_: Throwable) {
+        "v${com.example.BuildConfig.VERSION_NAME} (${com.example.BuildConfig.VERSION_CODE})"
     }
 }
 
